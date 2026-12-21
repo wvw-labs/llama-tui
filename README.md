@@ -63,6 +63,17 @@ with `make screenshots-live` / `python3 test/tools/capture_screenshots.py
   via `POST /tools` (`{"tool": ..., "params": {...}}`) and returns the result
   as a `role: "tool"` message. The conversation then continues automatically
   (up to `LLAMA_TUI_MAX_TOOL_ROUNDS` rounds, default 300).
+- **Context compaction**: when a request uses more than ~80% of `n_ctx`
+  (reported via `timings.prompt_n` or `usage.prompt_tokens`), old messages
+  are dropped between turns and between tool rounds, keeping the system
+  prompt and the most recent messages. If the server still rejects a prompt
+  as context-exhausted, the client trims harder and retries the round.
+- **Thinking-loop guard**: the client reads along with the streamed
+  `reasoning_content` and watches for repetition. When the same sentence
+  shows up `LLAMA_TUI_LOOP_REPEAT` times (default 4, `0` = off) within a
+  window of recent reasoning units, the stream is cut off and the model is
+  told: *"Genug nachgedacht, jetzt wird gearbeitet."* – after which it
+  answers directly (up to 3 nudges per turn).
 - **Client-side skills**: Claude-compatible skills (`.claude/skills/<name>/SKILL.md`
   with YAML frontmatter) in the current working directory are merged into the
   server's skills list result, and the read tool is answered from disk first –
@@ -169,6 +180,7 @@ LLAMA_TUI_API_KEY=*** ./llama-tui      # if llama-server runs with an API key
 | `LLAMA_TUI_CONNECT_TIMEOUT` | `30`    | TCP connect timeout in s               |
 | `LLAMA_TUI_SSE_TIMEOUT`     | `1800`  | overall deadline of one chat stream in s |
 | `LLAMA_TUI_SCROLLBACK`      | `50000` | max chat lines kept in the scrollback (`0` = unlimited) |
+| `LLAMA_TUI_LOOP_REPEAT`     | `4`     | thinking-loop guard: same reasoning sentence this often cuts the thinking off (`0` = off) |
 | `LLAMA_TUI_CONTEXT_FILE`    | –       | load this file as project context instead of `CLAUDE.md` + `AGENTS.md` (`/dev/null` disables it) |
 
 The server must be started with `--jinja` (for tool calls) and optionally
@@ -203,7 +215,7 @@ llama-server -m model.gguf --jinja --tools all
 | `/queue`             | list the queued prompts (`/queue rm <n>` removes one) |
 | `/save`              | save the chat to `chats/<date>/` (`/save X`: last `X` messages, `/save X code`: last `X` code blocks, `/save code`: all code blocks) |
 | `/set`               | list the current settings                     |
-| `/set NAME=value`    | change a setting at runtime: `URL`, `API_KEY`, `HTTP_TIMEOUT`, `TOOL_TIMEOUT`, `MAX_TOOL_ROUNDS`, `CONNECT_TIMEOUT`, `SSE_TIMEOUT`, `SCROLLBACK` (case-insensitive, optional `LLAMA_TUI_` prefix; `URL` reconnects, `/set API_KEY=` stays out of the input history) |
+| `/set NAME=value`    | change a setting at runtime: `URL`, `API_KEY`, `HTTP_TIMEOUT`, `TOOL_TIMEOUT`, `MAX_TOOL_ROUNDS`, `CONNECT_TIMEOUT`, `SSE_TIMEOUT`, `SCROLLBACK`, `LOOP_REPEAT` (case-insensitive, optional `LLAMA_TUI_` prefix; `URL` reconnects, `/set API_KEY=` stays out of the input history) |
 | `/clear`             | delete chat history, `/run` queue and screen  |
 | `/quit` `/q` `/exit` | exit the app                                  |
 
@@ -269,6 +281,8 @@ LLAMA_LIVE_URL=http://myhost:8080 make test
 | `suites/tui/tui_edge_cases_test.py` | context trimming, tool-round limit, mid-stream drop, Ctrl+C mid-stream, resize, connection failure, env-var and `/connect` edge cases |
 | `suites/tui/tui_scrollback_cap_test.py` | scrollback buffer stays bounded and the app survives heavy trimming |
 | `suites/tui/tui_live_rate_test.py`  | live tokens/s tracks the present speed (reasoning → answer transition) |
+| `suites/tui/tui_loop_guard_test.py` | thinking-loop guard: cut off looping reasoning, nudge, direct answer |
+| `suites/tui/tui_context_compaction_test.py` | context compaction: server-side context-exhausted retry, history trimmed between turns |
 | `suites/tui/tui_tools_format_test.py` | `/tools` output: descriptions cut to 2 lines, ellipsised, no dangling dash |
 | `suites/tui/tui_tools_call_test.py` | `/tools` grouping (servers → tools) and direct tool calls with parameter prompts |
 | `suites/tui/tui_tools_legacy_test.py` | `/tools` on older llama.cpp builds without the `mcp_server` field (servers derived from `<server>_<tool>` names) |

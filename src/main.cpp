@@ -46,6 +46,7 @@
 #include <poll.h>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include <sys/ioctl.h>
@@ -135,6 +136,8 @@ static void drain_wake_pipe() {
 static std::atomic<long> g_http_timeout{10};      // info fetches: /props, /v1/models, /tools (10 s)
 static std::atomic<long> g_tool_timeout{120};     // tool execution via POST /tools (120 s)
 static std::atomic<int> g_max_tool_rounds{300};    // tool-call rounds per chat turn (300)
+static std::atomic<long> g_loop_repeat{4};         // thinking-loop guard: same reasoning unit
+                                                   // this often in the window -> cut off (0 = off)
 static std::atomic<size_t> g_scrollback{50000};   // max chat lines kept in the scrollback (50000; 0 = unlimited)
 
 // API key (from LLAMA_TUI_API_KEY, overridable via /set API_KEY=...). Mutex-
@@ -1330,28 +1333,34 @@ static mj::Value make_assistant(const std::string& text) {
 }
 
 // Long agentic sessions accumulate history until the context window is
-// exceeded. When the last request used more than ~80% of n_ctx, old messages
-// are dropped (a leading system message and the most recent ones are kept,
-// within a budget of ~60% of the context). The cut point is always a user or
-// plain assistant message, so tool_calls/tool-result pairs are never split
-// and the history stays well-formed.
-static void trim_history_if_needed(int prompt_n) {
+// exceeded. When the last request used more than ~80% of n_ctx (or the
+// server rejects the prompt as too long), old messages are dropped: a
+// leading system message and the most recent ones are kept, within a
+// budget of ~60% of the context. The cut point is always a user or plain
+// assistant message, so tool_calls/tool-result pairs are never split and
+// the history stays well-formed. Returns how many messages were dropped.
+//
+// Chars-per-token is 3, not 4: German text, JSON tool arguments and code
+// tokenize denser, and an optimistic estimate leaves the next request over
+// the limit anyway (the "compaction does nothing" case).
+static size_t trim_messages(std::vector<mj::Value>& msgs, int prompt_n, bool force) {
     const int n_ctx = g_n_ctx.load();
     // 64-bit: n_ctx * 4 overflows int for n_ctx above ~536 million.
-    if (n_ctx <= 0 || (long long)prompt_n * 5 <= (long long)n_ctx * 4) return; // below 80% of the window
-    std::lock_guard<std::mutex> l(g_msg_mtx);
-    if (g_messages.size() < 4) return; // nothing sensible to trim
-    // budget in chars (~4 chars per token)
-    const size_t budget = (size_t)n_ctx * 6 / 10 * 4;
+    if (!force && (n_ctx <= 0 || (long long)prompt_n * 5 <= (long long)n_ctx * 4)) {
+        return 0; // below 80% of the window (and n_ctx known)
+    }
+    if (msgs.size() < 4) return 0; // nothing sensible to trim
+    // budget in chars (~3 chars per token; unknown n_ctx -> 16k chars)
+    const size_t budget = (n_ctx > 0) ? (size_t)n_ctx * 6 / 10 * 3 : (size_t)16384;
     size_t start = 0;
-    if (const mj::Value* r = g_messages[0].find("role")) {
+    if (const mj::Value* r = msgs[0].find("role")) {
         if (r->is_string() && r->str == "system") start = 1;
     }
     // walk back from the end, keeping messages while they fit the budget
     size_t chars = 0;
-    size_t keep_from = g_messages.size();
-    for (size_t i = g_messages.size(); i-- > start;) {
-        const mj::Value& m = g_messages[i];
+    size_t keep_from = msgs.size();
+    for (size_t i = msgs.size(); i-- > start;) {
+        const mj::Value& m = msgs[i];
         size_t len = 0;
         if (const mj::Value* c = m.find("content")) {
             if (c->is_string()) len += c->str.size();
@@ -1362,7 +1371,7 @@ static void trim_history_if_needed(int prompt_n) {
         if (const mj::Value* tc = m.find("tool_calls")) {
             if (tc->is_array()) len += mj::dump(*tc).size();
         }
-        if (chars + len > budget && i < g_messages.size() - 1) {
+        if (chars + len > budget && i < msgs.size() - 1) {
             keep_from = i + 1;
             break;
         }
@@ -1371,21 +1380,38 @@ static void trim_history_if_needed(int prompt_n) {
     }
     // never start the kept history with a tool result or with an assistant
     // message that has tool_calls (their results would be missing)
-    while (keep_from < g_messages.size()) {
-        const mj::Value& m = g_messages[keep_from];
+    while (keep_from < msgs.size()) {
+        const mj::Value& m = msgs[keep_from];
         const mj::Value* r = m.find("role");
         std::string role = (r && r->is_string()) ? r->str : std::string();
         if (role == "user" || (role == "assistant" && !m.find("tool_calls"))) break;
         keep_from++;
     }
-    if (keep_from <= start || keep_from >= g_messages.size()) return;
+    if (keep_from <= start || keep_from >= msgs.size()) return 0;
     std::vector<mj::Value> kept;
-    if (start == 1) kept.push_back(g_messages[0]); // keep the system prompt
-    kept.insert(kept.end(), g_messages.begin() + (long)keep_from, g_messages.end());
-    size_t removed = g_messages.size() - kept.size();
-    g_messages = std::move(kept);
-    push_event({"info", "Context limit reached - dropped " + std::to_string(removed) +
-        " older messages (" + std::to_string(g_messages.size()) + " kept)."});
+    if (start == 1) kept.push_back(msgs[0]); // keep the system prompt
+    kept.insert(kept.end(), msgs.begin() + (long)keep_from, msgs.end());
+    size_t removed = msgs.size() - kept.size();
+    msgs = std::move(kept);
+    return removed;
+}
+
+static void trim_history_if_needed(int prompt_n) {
+    std::lock_guard<std::mutex> l(g_msg_mtx);
+    size_t removed = trim_messages(g_messages, prompt_n, false);
+    if (removed > 0) {
+        push_event({"info", "Context limit reached - dropped " + std::to_string(removed) +
+            " older messages (" + std::to_string(g_messages.size()) + " kept)."});
+    }
+}
+
+// True when a failed request looks like a context-length rejection: the
+// server's error text mentions "context" (llama-server, vLLM and friends
+// all word it that way).
+static bool err_is_context(const std::string& err) {
+    std::string lower = err;
+    for (auto& c : lower) c = (char)std::tolower((unsigned char)c);
+    return lower.find("context") != std::string::npos;
 }
 
 static size_t queue_size() {
@@ -1400,6 +1426,63 @@ static size_t clear_queue() {
     return n;
 }
 
+// ---------------------------------------------------------- thinking loop guard
+//
+// Reads along with the reasoning stream: the reasoning is split into units
+// (lines / sentence fragments at ASCII punctuation - byte-safe for UTF-8,
+// since continuation bytes are never <= 0x7F) and counted in a sliding
+// window. When the same unit (>= kMinUnit chars) shows up kRepeat times or
+// more in the window, the model is going in circles: run_chat_turn() cuts
+// the stream off and sends the nudge "Genug nachgedacht, jetzt wird
+// gearbeitet." Threshold via LLAMA_TUI_LOOP_REPEAT / /set LOOP_REPEAT
+// (0 = off).
+struct ThinkingLoopGuard {
+    static constexpr size_t kWindow  = 48;  // units considered at once
+    static constexpr size_t kMinUnit = 12;  // ignore fragments shorter than this
+
+    std::string pending;                    // delta tail, not split off yet
+    std::vector<std::string> window;        // recent units, oldest first
+    std::unordered_map<std::string, int> freq;
+
+    void reset() { pending.clear(); window.clear(); freq.clear(); }
+
+    // Feed one reasoning delta; splits it into units at punctuation.
+    void feed(const std::string& delta) {
+        pending += delta;
+        size_t start = 0;
+        for (size_t i = 0; i < pending.size(); i++) {
+            char c = pending[i];
+            if (c == '\n' || c == '.' || c == '!' || c == '?' || c == ':' || c == ';') {
+                push_unit(trim_ws(pending.substr(start, i - start)));
+                start = i + 1;
+            }
+        }
+        pending.erase(0, start);
+    }
+
+    // True when some unit repeats often enough to count as a loop.
+    bool looped() const {
+        const int kRepeat = (int)g_loop_repeat.load();
+        if (kRepeat < 2) return false; // 0/1 = guard off
+        for (const auto& kv : freq) {
+            if (kv.second >= kRepeat) return true;
+        }
+        return false;
+    }
+
+private:
+    void push_unit(const std::string& u) {
+        if (u.size() < kMinUnit) return;
+        if (window.size() >= kWindow) {
+            auto it = freq.find(window.front());
+            if (it != freq.end() && --(it->second) <= 0) freq.erase(it);
+            window.erase(window.begin());
+        }
+        window.push_back(u);
+        freq[u]++;
+    }
+};
+
 // One chat turn: streams the current g_messages until the assistant answers
 // without tool calls (or the round limit / abort is hit) and commits the turn
 // to the history. The queue loop below calls this once per prompt.
@@ -1409,10 +1492,11 @@ static void run_chat_turn() {
         std::lock_guard<std::mutex> l(g_msg_mtx);
         msgs = g_messages; // includes the user message that started this turn
     }
-    const size_t base = msgs.size();
+    size_t base = msgs.size();      // index of this turn's first message (moves when trimmed)
     bool completed = false;
     std::string fail_reason;
     int last_prompt_n = 0;
+    int ctx_retries = 0;            // forced trims after server-side context errors
 
     // live stats for the perf thread
     g_generating = false;
@@ -1430,7 +1514,12 @@ static void run_chat_turn() {
     double turn_pred_per_second = -1;      // timings.predicted_per_second, if sent
     double turn_prompt_per_second = -1;    // timings.prompt_per_second, if sent
 
+    // Thinking-loop guard state (see ThinkingLoopGuard above).
+    ThinkingLoopGuard loop_guard;
+    int loop_nudges = 0; // nudges sent this turn (bounded, so a stubborn loop ends)
+
     for (int round = 1; ; round++) {
+        loop_guard.reset(); // fresh window for every round
         if (g_abort.load()) { fail_reason = "aborted"; break; }
         if (round > g_max_tool_rounds) {
             push_event({"info", "Tool round limit (" + std::to_string(g_max_tool_rounds) +
@@ -1439,6 +1528,26 @@ static void run_chat_turn() {
             msgs.push_back(make_assistant("(Stopped: tool round limit reached.)"));
             completed = true;
             break;
+        }
+
+        // Compaction between tool rounds: a long agentic turn can outgrow
+        // the context without ever reaching the end-of-turn check. Trim the
+        // working set and the committed history together, so the next request
+        // - and later turns - actually see the smaller history.
+        if (round > 1 && last_prompt_n > 0) {
+            size_t new_count = msgs.size() - base;
+            size_t removed = 0;
+            {
+                std::lock_guard<std::mutex> l(g_msg_mtx);
+                removed = trim_messages(msgs, last_prompt_n, false);
+                if (removed > 0) trim_messages(g_messages, last_prompt_n, false);
+            }
+            if (removed > 0) {
+                if (new_count > msgs.size()) new_count = msgs.size();
+                base = msgs.size() - new_count;
+                push_event({"info", "Context pressure - dropped " + std::to_string(removed) +
+                    " older messages mid-turn."});
+            }
         }
 
         // snapshot of the server info for this round
@@ -1488,8 +1597,12 @@ static void run_chat_turn() {
             turn_last_chunk_ms = t;
         };
 
+        // Set when the loop guard trips: ends the stream like an abort, but
+        // is handled as a nudge round below instead of a failed request.
+        bool loop_break = false;
+
         bool ok = http_sse(url + "/v1/chat/completions", mj::dump(req), auth_headers(),
-                           is_aborted,
+                           [&]() { return g_abort.load() || loop_break; },
                            [&](const std::string& payload) {
                                if (payload == "[DONE]") return;
                                mj::Value v;
@@ -1531,6 +1644,11 @@ static void run_chat_turn() {
                                        reasoning += rc->str;
                                        note_chunk();
                                        push_event({"reasoning", rc->str});
+                                       // Loop guard: watch the reasoning for repetition.
+                                       loop_guard.feed(rc->str);
+                                       if (!loop_break && loop_nudges < 3 && loop_guard.looped()) {
+                                           loop_break = true;
+                                       }
                                    }
                                }
                                if (const mj::Value* tcs = d->find("tool_calls")) {
@@ -1560,7 +1678,44 @@ static void run_chat_turn() {
                            },
                            err, status);
 
+        // Thinking loop detected: the stream was cut off on purpose. Keep the
+        // (looped) reasoning in the history, then tell the model to stop
+        // thinking and work, and continue with a fresh round.
+        if (loop_break) {
+            loop_nudges++;
+            push_event({"info", "Thinking loop detected (" +
+                std::to_string(loop_nudges) + "/3) - reasoning cut off, nudging the model."});
+            mj::Value am = make_assistant(content);
+            if (!reasoning.empty()) am["reasoning_content"] = mj::mkStr(reasoning);
+            msgs.push_back(am);
+            mj::Value um = mj::mkObj();
+            um["role"] = mj::mkStr("user");
+            um["content"] = mj::mkStr("Genug nachgedacht, jetzt wird gearbeitet. "
+                                      "Antworte jetzt direkt und knapp - kein weiteres Reasoning.");
+            msgs.push_back(um);
+            continue;
+        }
+
         if (!ok) {
+            // Context exhausted on the server side: drop old messages from
+            // the working set and retry the round instead of giving up.
+            if (err_is_context(err) && ctx_retries < 3 && msgs.size() > 2) {
+                ctx_retries++;
+                size_t new_count = msgs.size() - base;
+                size_t removed = 0;
+                {
+                    std::lock_guard<std::mutex> l(g_msg_mtx);
+                    removed = trim_messages(msgs, last_prompt_n, true);
+                    if (removed > 0) trim_messages(g_messages, last_prompt_n, true);
+                }
+                if (removed > 0) {
+                    if (new_count > msgs.size()) new_count = msgs.size();
+                    base = msgs.size() - new_count;
+                    push_event({"info", "Context exhausted - dropped " +
+                        std::to_string(removed) + " older messages, retrying."});
+                    continue;
+                }
+            }
             fail_reason = g_abort.load() ? "aborted"
             : (err.empty() ? ("HTTP " + std::to_string(status)) : err);
             if (g_abort.load()) {
@@ -1603,6 +1758,10 @@ static void run_chat_turn() {
             if (const mj::Value* pn = timings.find("prompt_n")) {
                 if (pn->is_number()) last_prompt_n = mj::clamp_i(pn->as_number());
             }
+            // usage.prompt_tokens is the reliable prompt size; without it
+            // (servers that send no timings object) compaction would never
+            // trigger - the larger of the two counts wins.
+            if (turn_prompt_tokens > last_prompt_n) last_prompt_n = (int)turn_prompt_tokens;
             if (const mj::Value* pps = timings.find("predicted_per_second")) {
                 if (pps->is_number()) turn_pred_per_second = pps->as_number();
             }
@@ -1845,6 +2004,8 @@ static void show_settings() {
     add_line("  SSE_TIMEOUT     = " + std::to_string(http_sse_deadline()) + " s", 36);
     add_line("  SCROLLBACK      = " + std::to_string(g_scrollback.load()) +
              (g_scrollback.load() == 0 ? " (unlimited)" : " lines"), 36);
+    add_line("  LOOP_REPEAT     = " + std::to_string(g_loop_repeat.load()) +
+             (g_loop_repeat.load() < 2 ? " (off)" : ""), 36);
 }
 
 // /set NAME=value - override a setting at runtime. NAME may carry the
@@ -1890,10 +2051,12 @@ static void handle_set(const std::string& arg) {
     }
 
     bool numeric = (name == "HTTP_TIMEOUT" || name == "TOOL_TIMEOUT" || name == "MAX_TOOL_ROUNDS" ||
-                    name == "CONNECT_TIMEOUT" || name == "SSE_TIMEOUT" || name == "SCROLLBACK");
+                    name == "CONNECT_TIMEOUT" || name == "SSE_TIMEOUT" || name == "SCROLLBACK" ||
+                    name == "LOOP_REPEAT");
     if (!numeric) { add_line("Unknown setting: " + name + " (see /help)", 31); return; }
 
-    long min_val = (name == "SCROLLBACK") ? 0 : 1; // SCROLLBACK 0 = unlimited
+    // SCROLLBACK and LOOP_REPEAT accept 0 (unlimited / guard off).
+    long min_val = (name == "SCROLLBACK" || name == "LOOP_REPEAT") ? 0 : 1;
     long n;
     if (!parse_set_long(value, n) || n < min_val) {
         add_line("Invalid value for " + name + ": '" + value + "' (expected a number >= " +
@@ -1906,8 +2069,10 @@ static void handle_set(const std::string& arg) {
     else if (name == "CONNECT_TIMEOUT") http_set_connect_timeout(n);
     else if (name == "SSE_TIMEOUT") http_set_sse_deadline(n);
     else if (name == "SCROLLBACK") g_scrollback = (size_t)n;
-    add_line(name + " = " + std::to_string(n) +
-             ((name == "SCROLLBACK" && n == 0) ? " (unlimited)" : ""), 32);
+    else if (name == "LOOP_REPEAT") g_loop_repeat = n;
+    std::string suffix = (name == "SCROLLBACK" && n == 0) ? " (unlimited)"
+                       : (name == "LOOP_REPEAT" && n < 2) ? " (off)" : "";
+    add_line(name + " = " + std::to_string(n) + suffix, 32);
 }
 
 // ---------------------------------------------------------------- save
@@ -2774,6 +2939,8 @@ static void print_usage() {
         "  LLAMA_TUI_CONNECT_TIMEOUT= TCP connect timeout in s (default 30)\n"
         "  LLAMA_TUI_SSE_TIMEOUT=     chat stream deadline in s (default 1800)\n"
         "  LLAMA_TUI_SCROLLBACK=      max chat lines kept (default 50000, 0=unlimited)\n"
+        "  LLAMA_TUI_LOOP_REPEAT=     reasoning repetition threshold: the same sentence\n"
+        "                             this often cuts the thinking off (default 4, 0=off)\n"
         "  LLAMA_TUI_CONTEXT_FILE=    load this file as project context instead of\n"
         "                             CLAUDE.md + AGENTS.md (/dev/null disables it)\n"
         "\n"
@@ -2813,6 +2980,7 @@ int main(int argc, char** argv) {
     //   LLAMA_TUI_CONNECT_TIMEOUT=   TCP connect timeout (30 s)
     //   LLAMA_TUI_SSE_TIMEOUT=       overall chat stream deadline (1800 s)
     //   LLAMA_TUI_SCROLLBACK=        max chat lines kept (50000; 0 = unlimited)
+    //   LLAMA_TUI_LOOP_REPEAT=       thinking-loop repetition threshold (4; 0 = off)
     g_http_timeout = env_long("LLAMA_TUI_HTTP_TIMEOUT", 10);
     g_tool_timeout = env_long("LLAMA_TUI_TOOL_TIMEOUT", 120);
     g_max_tool_rounds = (int)env_long("LLAMA_TUI_MAX_TOOL_ROUNDS", 300);
@@ -2822,6 +2990,11 @@ int main(int argc, char** argv) {
         char* end = nullptr;
         long n = std::strtol(sb, &end, 10);
         if (end != sb && *end == '\0' && n >= 0) g_scrollback = (size_t)n; // 0 = unlimited
+    }
+    if (const char* lr = std::getenv("LLAMA_TUI_LOOP_REPEAT")) {
+        char* end = nullptr;
+        long n = std::strtol(lr, &end, 10);
+        if (end != lr && *end == '\0' && n >= 0) g_loop_repeat = n; // 0 = off
     }
     if (const char* k = std::getenv("LLAMA_TUI_API_KEY")) g_api_key = k;
 

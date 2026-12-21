@@ -31,6 +31,7 @@ TUI_SUITES = [
     "suites/tui/tui_edge_cases_test.py",
     "suites/tui/tui_scrollback_cap_test.py",
     "suites/tui/tui_live_rate_test.py",
+    "suites/tui/tui_loop_guard_test.py",
     "suites/tui/tui_tools_format_test.py",
     "suites/tui/tui_tools_call_test.py",
     "suites/tui/tui_tools_legacy_test.py",
@@ -39,6 +40,7 @@ TUI_SUITES = [
     "suites/tui/tui_set_test.py",
     "suites/tui/tui_queue_test.py",
     "suites/tui/tui_context_test.py",
+    "suites/tui/tui_context_compaction_test.py",
     "suites/tui/tui_save_test.py",
 ]
 STATS_SUITES = [
