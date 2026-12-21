@@ -1,24 +1,27 @@
-// Minimal HTTP/1.1 client over POSIX sockets (http:// only).
+// Minimal HTTP client on top of libcurl (statically linked into both
+// binaries). Every request - http:// and https:// alike - goes through
+// libcurl: no sockets of our own, no forked curl binary, no runtime
+// dependency. libcurl handles TLS, chunked transfer and content-encoding
+// (gzip/br/zstd) transparently.
 #include "http.hpp"
 
-#include <sys/socket.h>
-#include <sys/types.h>
-#include <netdb.h>
-#include <poll.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <cstring>
-#include <cstdlib>
+#include <curl/curl.h>
+
+#include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
-#include <algorithm>
-#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
 
 // Configurable timeouts (set via http_set_* below, e.g. from environment
 // variables in main() or the /set command). Atomic because /set may update
-// them while requests are in flight. Defaults match the previous hardcoded
-// values.
+// them while requests are in flight.
 static std::atomic<long> g_connect_timeout_sec{30};
 static std::atomic<long> g_sse_deadline_sec{1800};
 
@@ -27,421 +30,216 @@ void http_set_sse_deadline(long sec) { if (sec > 0) g_sse_deadline_sec = sec; }
 long http_connect_timeout() { return g_connect_timeout_sec; }
 long http_sse_deadline() { return g_sse_deadline_sec; }
 
+// TLS overrides (LLAMA_TUI_CA_BUNDLE / LLAMA_TUI_INSECURE, /set at runtime).
+static std::mutex g_ca_mtx;
+static std::string g_ca_bundle;
+static std::atomic<bool> g_insecure{false};
+void http_set_ca_bundle(const std::string& path) {
+    std::lock_guard<std::mutex> l(g_ca_mtx);
+    g_ca_bundle = path;
+}
+void http_set_insecure(bool on) { g_insecure = on; }
+std::string http_ca_bundle() {
+    std::lock_guard<std::mutex> l(g_ca_mtx);
+    return g_ca_bundle;
+}
+bool http_insecure() { return g_insecure; }
+
 namespace {
 
-    using Clock = std::chrono::steady_clock;
+    constexpr size_t kMaxBodyBytes    = 256u * 1024 * 1024;
+    constexpr size_t kMaxSseLine      = 16u * 1024 * 1024;
 
-    constexpr int    kSliceMs           = 200;                // poll slice: abort/deadline check interval
-    constexpr size_t kMaxHeaderBytes    = 1024 * 1024;
-    constexpr size_t kMaxBodyBytes      = 256u * 1024 * 1024;
+    // curl_global_init is not thread-safe; both entry points may be called
+    // from different threads, so initialise exactly once.
+    void curl_init_once() {
+        static std::once_flag once;
+        std::call_once(once, [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
+    }
 
-    // RAII socket closer
-    struct Fd {
-        int fd;
-        explicit Fd(int f) : fd(f) {}
-        ~Fd() { if (fd >= 0) close(fd); }
-        Fd(const Fd&) = delete;
-        Fd& operator=(const Fd&) = delete;
-    };
+    // CA bundle for TLS verification. The statically linked libcurl has a
+    // distribution-specific compiled-in default; probe the common locations
+    // so the binary verifies against the system store on any distro.
+    // Env overrides (in this order): SSL_CERT_FILE, CURL_CA_BUNDLE.
+    const char* find_ca_bundle() {
+        static std::string bundle = [] {
+            {
+                std::lock_guard<std::mutex> l(g_ca_mtx);
+                if (!g_ca_bundle.empty()) return g_ca_bundle; // /set CA_BUNDLE wins
+            }
+            for (const char* e : {"SSL_CERT_FILE", "CURL_CA_BUNDLE"}) {
+                const char* v = std::getenv(e);
+                if (v && *v) return std::string(v);
+            }
+            static const char* candidates[] = {
+                "/etc/ssl/certs/ca-certificates.crt", // Debian/Ubuntu/Alpine/Arch
+                "/etc/pki/tls/certs/ca-bundle.crt",   // RHEL/Fedora/CentOS
+                "/etc/ssl/ca-bundle.pem",             // openSUSE
+                "/etc/pki/tls/cacert.pem",            // older RHEL
+                "/etc/ssl/cert.pem",                  // Slackware and friends
+                "/etc/certs/ca-certificates.crt",
+            };
+            for (const char* p : candidates) {
+                FILE* f = std::fopen(p, "r");
+                if (f) { std::fclose(f); return std::string(p); }
+            }
+            return std::string(); // none found: let OpenSSL do its thing
+        }();
+        return bundle.empty() ? nullptr : bundle.c_str();
+    }
 
-    struct Url {
-        std::string host; // without brackets for IPv6 literals
-        std::string port;
-        std::string path;
-        bool ipv6 = false;
-    };
+    bool has_crlf(const std::string& s) {
+        return s.find_first_of("\r\n") != std::string::npos;
+    }
 
-    bool parse_url(const std::string& url, Url& u) {
+    // Validate a URL: supported scheme, no control characters (header
+    // injection), non-empty host, numeric port. libcurl accepts much more
+    // (ftp://, weird host:port combos); we reject what it would mangle.
+    bool valid_url(const std::string& url) {
         for (unsigned char c : url) {
-            if (c <= 0x20 || c == 0x7f) return false; // no whitespace/control chars (header injection)
+            if (c <= 0x20 || c == 0x7f) return false;
         }
-        const std::string prefix = "http://";
-        if (url.size() < prefix.size() || url.compare(0, prefix.size(), prefix) != 0) return false;
-        std::string rest = url.substr(prefix.size());
-        size_t hash = rest.find('#');
-        if (hash != std::string::npos) rest.erase(hash);
-        size_t end = rest.find_first_of("/?");
+        std::string rest;
+        if (url.compare(0, 8, "https://") == 0) rest = url.substr(8);
+        else if (url.compare(0, 7, "http://") == 0) rest = url.substr(7);
+        else return false;
+        size_t end = rest.find_first_of("/?#");
         std::string hostport = rest.substr(0, end);
-        u.path = (end == std::string::npos) ? "/" : rest.substr(end);
-        if (u.path[0] == '?') u.path = "/" + u.path;
-        if (hostport.find('@') != std::string::npos) return false; // userinfo not supported
-
-        u.port = "80";
-        u.ipv6 = false;
-        if (!hostport.empty() && hostport[0] == '[') { // IPv6 literal: [::1]:8080
+        if (hostport.empty() || hostport.find('@') != std::string::npos) return false;
+        std::string host, port = "80";
+        if (hostport[0] == '[') { // IPv6 literal: [::1]:8080
             size_t rb = hostport.find(']');
             if (rb == std::string::npos) return false;
-            u.host = hostport.substr(1, rb - 1);
-            u.ipv6 = true;
+            host = hostport.substr(1, rb - 1);
             std::string after = hostport.substr(rb + 1);
             if (!after.empty()) {
                 if (after[0] != ':') return false;
-                u.port = after.substr(1);
+                port = after.substr(1);
             }
         } else {
             size_t colon = hostport.find(':');
-            if (colon == std::string::npos) {
-                u.host = hostport;
-            } else {
-                u.host = hostport.substr(0, colon);
-                u.port = hostport.substr(colon + 1);
-            }
+            if (colon == std::string::npos) host = hostport;
+            else { host = hostport.substr(0, colon); port = hostport.substr(colon + 1); }
         }
-        if (u.host.empty()) return false;
-        if (u.port.empty() || u.port.size() > 5) return false;
-        for (char c : u.port) {
+        if (host.empty()) return false;
+        if (port.empty() || port.size() > 5) return false;
+        for (char c : port) {
             if (!std::isdigit((unsigned char)c)) return false;
         }
-        long p = std::strtol(u.port.c_str(), nullptr, 10);
+        long p = std::strtol(port.c_str(), nullptr, 10);
         return p >= 1 && p <= 65535;
     }
 
-    std::string host_header(const Url& u) {
-        std::string h = u.ipv6 ? "[" + u.host + "]" : u.host;
-        if (u.port != "80") h += ":" + u.port;
-        return h;
-    }
+    // ---------------------------------------------------------------- write callback
+    struct WriteCtx {
+        std::string* body = nullptr;   // http_request: accumulated body
+        size_t cap = 0;
+        bool overflow = false;
+        const HttpAbortFn* aborted = nullptr;
 
-    int slice_for(Clock::time_point deadline) {
-        auto now = Clock::now();
-        if (now >= deadline) return 0;
-        long remain = (long)std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-        return (int)std::max(1L, std::min<long>(remain, kSliceMs));
-    }
+        // SSE mode: incoming bytes are fed through the line parser.
+        const std::function<void(const std::string&)>* on_event = nullptr;
+        std::string err_body;          // SSE mode: body snippet for error responses
+        std::string dec;               // bytes not yet handed to on_event
+        size_t scanned = 0;            // scan resume point in dec
+        bool done = false;             // "[DONE]" seen
+        bool got_data = false;         // at least one "data:" line seen
+        bool line_overflow = false;
+    };
 
-    // Non-blocking connect with timeout per address and abort polling.
-    int tcp_connect(const Url& u, long timeout_sec, const HttpAbortFn& aborted, std::string& err) {
-        struct addrinfo hints;
-        std::memset(&hints, 0, sizeof(hints));
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        struct addrinfo* res = nullptr;
-        int rc = getaddrinfo(u.host.c_str(), u.port.c_str(), &hints, &res);
-        if (rc != 0) {
-            err = std::string("DNS error: ") + gai_strerror(rc);
-            return -1;
-        }
-        int result = -1;
-        bool was_aborted = false;
-        for (struct addrinfo* p = res; p && !was_aborted; p = p->ai_next) {
-            int fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
-            if (fd < 0) continue;
-            int fl = fcntl(fd, F_GETFL, 0);
-            if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
-                close(fd);
-                continue;
-            }
-            bool connected = false;
-            if (connect(fd, p->ai_addr, p->ai_addrlen) == 0) {
-                connected = true;
-            } else if (errno == EINPROGRESS) {
-                const auto deadline = Clock::now() + std::chrono::seconds(timeout_sec);
-                for (;;) {
-                    if (aborted && aborted()) { was_aborted = true; break; }
-                    int slice = slice_for(deadline);
-                    if (slice == 0) break; // timeout
-                    struct pollfd pfd;
-                    pfd.fd = fd;
-                    pfd.events = POLLOUT;
-                    pfd.revents = 0;
-                    int pr = poll(&pfd, 1, slice);
-                    if (pr < 0) {
-                        if (errno == EINTR) continue;
-                        break;
-                    }
-                    if (pr == 0) continue;
-                    int soerr = 0;
-                    socklen_t sl = sizeof(soerr);
-                    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) == 0 && soerr == 0) connected = true;
-                    break;
-                }
-            }
-            if (connected) {
-                result = fd;
+    // Hands complete "data:" lines of ctx.dec to the event callback. With
+    // final_flush an unterminated last line is processed as well.
+    void parse_sse_lines(WriteCtx& c, bool final_flush) {
+        if (final_flush && !c.dec.empty() && c.dec.back() != '\n') c.dec += '\n';
+        size_t start = 0;
+        while (!c.done) {
+            size_t e = c.dec.find('\n', c.scanned);
+            if (e == std::string::npos) {
+                c.scanned = c.dec.size(); // nothing left to scan
                 break;
             }
-            close(fd);
+            if (e - start > kMaxSseLine) {
+                c.line_overflow = true;
+                break;
+            }
+            std::string line = c.dec.substr(start, e - start);
+            start = e + 1;
+            c.scanned = start;
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.compare(0, 5, "data:") != 0) continue;
+            c.got_data = true;
+            std::string payload = line.substr(5);
+            if (!payload.empty() && payload[0] == ' ') payload.erase(0, 1);
+            if (payload == "[DONE]") {
+                c.done = true;
+                break;
+            }
+            (*c.on_event)(payload);
         }
-        freeaddrinfo(res);
-        if (result < 0) {
-            if (was_aborted) err = "aborted";
-            else err = "connection to " + u.host + ":" + u.port + " failed";
-        }
-        return result;
+        c.dec.erase(0, start);
+        c.scanned = (c.scanned >= start) ? c.scanned - start : 0;
     }
 
-    bool send_all(int fd, const std::string& data, Clock::time_point deadline,
-                  const HttpAbortFn& aborted, std::string& err) {
-        size_t sent = 0;
-        while (sent < data.size()) {
-            if (aborted && aborted()) { err = "aborted"; return false; }
-            if (Clock::now() >= deadline) { err = "send timeout"; return false; }
-            ssize_t n = send(fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
-            if (n > 0) {
-                sent += (size_t)n;
-                continue;
+    // True when the caller supplied an abort callback AND it signals.
+    // (The callback itself may be an empty std::function - calling it then
+    // throws std::bad_function_call, so check emptiness first.)
+    bool abort_signalled(const HttpAbortFn* p) {
+        return p && static_cast<bool>(*p) && (*p)();
+    }
+
+    size_t write_cb(char* data, size_t sz, size_t n, void* ud) {
+        WriteCtx& c = *(WriteCtx*)ud;
+        size_t total = sz * n;
+        if (c.on_event) {
+            if (c.err_body.size() < 64 * 1024) c.err_body.append(data, total);
+            c.dec.append(data, total);
+            if (c.dec.size() > kMaxSseLine) {
+                c.line_overflow = true;
+                return 0; // abort the transfer
             }
-            if (n < 0 && errno == EINTR) continue;
-            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                struct pollfd pfd;
-                pfd.fd = fd;
-                pfd.events = POLLOUT;
-                pfd.revents = 0;
-                int pr = poll(&pfd, 1, kSliceMs);
-                if (pr < 0 && errno != EINTR) { err = "send failed"; return false; }
-                continue;
-            }
-            err = "send failed";
-            return false;
+            parse_sse_lines(c, false);
+            return total;
         }
-        return true;
-                  }
+        c.body->append(data, total);
+        if (c.body->size() > c.cap) {
+            c.overflow = true;
+            return 0; // abort the transfer
+        }
+        if (abort_signalled(c.aborted)) return 0;
+        return total;
+    }
 
-                  enum class Recv { Data, Timeout, Closed, Error, Aborted };
+    // Progress callback: lets an abort take effect even while no data
+    // arrives (e.g. during prompt processing).
+    int xfer_cb(void* ud, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+        WriteCtx& c = *(WriteCtx*)ud;
+        return abort_signalled(c.aborted) ? 1 : 0;
+    }
 
-                  // Waits for data until `deadline`, polling `aborted` every kSliceMs.
-                  Recv recv_wait(int fd, std::string& out, Clock::time_point deadline, const HttpAbortFn& aborted) {
-                      char tmp[16384];
-                      for (;;) {
-                          if (aborted && aborted()) return Recv::Aborted;
-                          int slice = slice_for(deadline);
-                          if (slice == 0) return Recv::Timeout;
-                          struct pollfd pfd;
-                          pfd.fd = fd;
-                          pfd.events = POLLIN;
-                          pfd.revents = 0;
-                          int pr = poll(&pfd, 1, slice);
-                          if (pr < 0) {
-                              if (errno == EINTR) continue;
-                              return Recv::Error;
-                          }
-                          if (pr == 0) continue;
-                          ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
-                          if (n > 0) {
-                              out.append(tmp, (size_t)n);
-                              return Recv::Data;
-                          }
-                          if (n == 0) return Recv::Closed;
-                          if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-                          return Recv::Error;
-                      }
-                  }
+    // RAII helpers
+    struct EasyHandle {
+        CURL* h;
+        explicit EasyHandle(CURL* x) : h(x) {}
+        ~EasyHandle() { if (h) curl_easy_cleanup(h); }
+    };
+    struct SlistGuard {
+        curl_slist* l = nullptr;
+        ~SlistGuard() { curl_slist_free_all(l); }
+    };
 
-                  std::string recv_error(Recv r, const char* what) {
-                      switch (r) {
-                          case Recv::Timeout: return std::string("Timeout waiting for ") + what;
-                          case Recv::Closed:  return std::string("Connection closed prematurely (") + what + ")";
-                          case Recv::Aborted: return "aborted";
-                          default:            return std::string("Connection error (") + what + ")";
-                      }
-                  }
-
-                  std::string to_lower(std::string s) {
-                      for (auto& c : s) c = (char)std::tolower((unsigned char)c);
-                      return s;
-                  }
-
-                  std::string trim(const std::string& s) {
-                      size_t b = s.find_first_not_of(" \t");
-                      if (b == std::string::npos) return "";
-                      size_t e = s.find_last_not_of(" \t");
-                      return s.substr(b, e - b + 1);
-                  }
-
-                  bool has_crlf(const std::string& s) {
-                      return s.find_first_of("\r\n") != std::string::npos;
-                  }
-
-                  std::string build_request(const std::string& method, const Url& u, const std::string& body,
-                                            const HttpHeaderList& extra, const char* accept, bool force_json) {
-                      std::string req = method + " " + u.path + " HTTP/1.1\r\n";
-                      req += "Host: " + host_header(u) + "\r\n";
-                      req += "User-Agent: llama-tui/1.0\r\n";
-                      req += std::string("Accept: ") + accept + "\r\n";
-                      req += "Connection: close\r\n";
-                      if (force_json || !body.empty()) req += "Content-Type: application/json\r\n";
-                      for (const auto& h : extra) {
-                          if (h.name.empty() || has_crlf(h.name) || has_crlf(h.value)) continue; // never allow header injection
-                          req += h.name + ": " + h.value + "\r\n";
-                      }
-                      req += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n";
-                      req += body;
-                      return req;
-                                            }
-
-                                            struct HeadInfo {
-                                                long status = 0;
-                                                bool chunked = false;
-                                                long content_length = -1;
-                                            };
-
-                                            enum class ChunkResult { More, Done, Bad };
-
-                                            // Chunk state machine: decodes chunk-framed data from `raw` into `out`.
-                                            // state: 0 = chunk header, 1 = chunk data, 2 = CRLF after the chunk.
-                                            // Returns Done when the zero-size terminating chunk was reached, Bad for a
-                                            // malformed chunk header, More if more input is needed.
-                                            // Important: the CRLF after each chunk must be skipped explicitly,
-                                            // otherwise it would be parsed as a size-0 chunk header on the next pass.
-                                            ChunkResult chunk_decode(std::string& raw, std::string& out, size_t& chunk_left, int& state) {
-                                                while (!raw.empty()) {
-                                                    if (state == 0) { // chunk header
-                                                        size_t pos = raw.find("\r\n");
-                                                        if (pos == std::string::npos) return raw.size() > 65536 ? ChunkResult::Bad : ChunkResult::More;
-                                                        std::string szline = raw.substr(0, pos);
-                                                        size_t sc = szline.find(';');
-                                                        if (sc != std::string::npos) szline.erase(sc);
-                                                        szline = trim(szline);
-                                                        if (szline.empty() || szline.size() > 16) return ChunkResult::Bad;
-                                                        for (char c : szline) {
-                                                            if (!std::isxdigit((unsigned char)c)) return ChunkResult::Bad;
-                                                        }
-                                                        size_t sz = (size_t)std::strtoull(szline.c_str(), nullptr, 16);
-                                                        raw.erase(0, pos + 2);
-                                                        if (sz == 0) return ChunkResult::Done;
-                                                        chunk_left = sz;
-                                                        state = 1;
-                                                    } else if (state == 1) { // chunk data
-                                                        size_t n = std::min(chunk_left, raw.size());
-                                                        out.append(raw, 0, n);
-                                                        raw.erase(0, n);
-                                                        chunk_left -= n;
-                                                        if (chunk_left == 0) state = 2;
-                                                    } else { // CRLF after the chunk
-                                                        if (raw.size() < 2) return ChunkResult::More;
-                                                        if (raw[0] != '\r' || raw[1] != '\n') return ChunkResult::Bad;
-                                                        raw.erase(0, 2);
-                                                        state = 0;
-                                                    }
-                                                }
-                                                return ChunkResult::More;
-                                            }
-
-                                            // Reads until end of headers ("\r\n\r\n"); remaining bytes stay in buf.
-                                            // Interim 1xx responses are skipped.
-                                            bool read_headers(int fd, HeadInfo& hi, std::string& buf, Clock::time_point deadline,
-                                                              const HttpAbortFn& aborted, std::string& err) {
-                                                for (;;) {
-                                                    size_t pos = buf.find("\r\n\r\n");
-                                                    if (pos != std::string::npos) {
-                                                        std::string head = buf.substr(0, pos);
-                                                        buf.erase(0, pos + 4);
-                                                        hi = HeadInfo();
-                                                        size_t sp1 = head.find(' ');
-                                                        if (sp1 == std::string::npos) {
-                                                            err = "Invalid status line";
-                                                            return false;
-                                                        }
-                                                        hi.status = std::strtol(head.substr(sp1 + 1, 3).c_str(), nullptr, 10);
-                                                        if (hi.status < 100 || hi.status > 599) {
-                                                            err = "Invalid status line";
-                                                            return false;
-                                                        }
-                                                        size_t nl = head.find('\n');
-                                                        size_t start = (nl == std::string::npos) ? head.size() : nl + 1;
-                                                        while (start < head.size()) {
-                                                            size_t e = head.find('\n', start);
-                                                            if (e == std::string::npos) e = head.size();
-                                                            std::string line = head.substr(start, e - start);
-                                                            if (!line.empty() && line.back() == '\r') line.pop_back();
-                                                            size_t cp = line.find(':');
-                                                            if (cp != std::string::npos) {
-                                                                std::string name = to_lower(trim(line.substr(0, cp)));
-                                                                std::string value = trim(line.substr(cp + 1));
-                                                                if (name == "transfer-encoding" && to_lower(value).find("chunked") != std::string::npos) {
-                                                                    hi.chunked = true;
-                                                                }
-                                                                if (name == "content-length") {
-                                                                    char* endp = nullptr;
-                                                                    long long v = std::strtoll(value.c_str(), &endp, 10);
-                                                                    if (endp != value.c_str() && v >= 0) hi.content_length = (long)v;
-                                                                }
-                                                            }
-                                                            start = e + 1;
-                                                        }
-                                                        if (hi.status >= 100 && hi.status < 200 && hi.status != 101) continue; // interim: wait for the real one
-                                                        return true;
-                                                    }
-                                                    if (buf.size() > kMaxHeaderBytes) {
-                                                        err = "Headers too large";
-                                                        return false;
-                                                    }
-                                                    Recv r = recv_wait(fd, buf, deadline, aborted);
-                                                    if (r != Recv::Data) {
-                                                        err = (r == Recv::Closed) ? "Connection closed (during headers)" : recv_error(r, "headers");
-                                                        return false;
-                                                    }
-                                                }
-                                                              }
-
-                                                              // Reads the response body (chunked / Content-Length / until close) into `body`.
-                                                              // `buf` holds leftover bytes from the header phase. idle_sec is the maximum
-                                                              // time to wait for more data.
-                                                              bool read_body(int fd, const HeadInfo& hi, bool no_body, std::string& buf, std::string& body,
-                                                                             long idle_sec, const HttpAbortFn& aborted, std::string& err, size_t max_bytes) {
-                                                                  if (no_body) return true;
-                                                                  auto idle = [&] { return Clock::now() + std::chrono::seconds(idle_sec); };
-
-                                                                  if (hi.chunked) {
-                                                                      size_t chunk_left = 0;
-                                                                      int cstate = 0;
-                                                                      for (;;) {
-                                                                          ChunkResult cr = chunk_decode(buf, body, chunk_left, cstate);
-                                                                          if (cr == ChunkResult::Done) return true;
-                                                                          if (cr == ChunkResult::Bad) {
-                                                                              err = "Invalid chunked encoding";
-                                                                              return false;
-                                                                          }
-                                                                          if (body.size() > max_bytes) {
-                                                                              err = "Response too large";
-                                                                              return false;
-                                                                          }
-                                                                          Recv r = recv_wait(fd, buf, idle(), aborted);
-                                                                          if (r != Recv::Data) {
-                                                                              err = recv_error(r, "chunked body");
-                                                                              return false;
-                                                                          }
-                                                                      }
-                                                                  }
-
-                                                                  // Non-chunked: the rest of buf (from the header phase) belongs to the body.
-                                                                  // Important: adopt it even if the connection is already closed.
-                                                                  body += buf;
-                                                                  buf.clear();
-                                                                  if (hi.content_length >= 0) {
-                                                                      const size_t want = (size_t)hi.content_length;
-                                                                      if (want > max_bytes) {
-                                                                          err = "Response too large";
-                                                                          return false;
-                                                                      }
-                                                                      while (body.size() < want) {
-                                                                          Recv r = recv_wait(fd, buf, idle(), aborted);
-                                                                          if (r != Recv::Data) {
-                                                                              err = recv_error(r, "body");
-                                                                              return false;
-                                                                          }
-                                                                          body += buf;
-                                                                          buf.clear();
-                                                                      }
-                                                                      if (body.size() > want) body.resize(want);
-                                                                      return true;
-                                                                  }
-                                                                  // no length given: read until the server closes the connection
-                                                                  for (;;) {
-                                                                      if (body.size() > max_bytes) {
-                                                                          err = "Response too large";
-                                                                          return false;
-                                                                      }
-                                                                      Recv r = recv_wait(fd, buf, idle(), aborted);
-                                                                      if (r == Recv::Closed) return true;
-                                                                      if (r != Recv::Data) {
-                                                                          err = recv_error(r, "body");
-                                                                          return false;
-                                                                      }
-                                                                      body += buf;
-                                                                      buf.clear();
-                                                                  }
-                                                                             }
+    // Builds the header list: caller headers (CRLF-checked) plus defaults.
+    void setup_headers(SlistGuard& sg, const HttpHeaderList& extra, const char* accept,
+                       bool force_json) {
+        std::vector<std::string> owned;
+        owned.push_back(std::string("Accept: ") + accept);
+        owned.push_back("User-Agent: llama-tui/1.0");
+        if (force_json) owned.push_back("Content-Type: application/json");
+        for (const auto& e : extra) {
+            if (e.name.empty() || has_crlf(e.name) || has_crlf(e.value)) continue; // no header injection
+            owned.push_back(e.name + ": " + e.value);
+        }
+        for (const auto& s : owned) sg.l = curl_slist_append(sg.l, s.c_str());
+    }
 
 } // namespace
 
@@ -451,177 +249,150 @@ HttpResult http_request(const std::string& url, const std::string& method,
                         long timeout_sec,
                         const HttpAbortFn& aborted,
                         size_t max_body_bytes) {
+    curl_init_once();
     HttpResult res;
-    Url u;
-    if (!parse_url(url, u)) {
-        res.error = "Invalid URL (only http:// is supported): " + url;
+    if (!valid_url(url)) {
+        res.error = "Invalid URL (only http:// and https:// are supported): " + url;
         return res;
     }
-    int fd = tcp_connect(u, timeout_sec, aborted, res.error);
-    if (fd < 0) return res;
-    Fd guard(fd);
-    auto idle = [&] { return Clock::now() + std::chrono::seconds(timeout_sec); };
+    if (max_body_bytes == 0) max_body_bytes = kMaxBodyBytes;
 
-    std::string req = build_request(method, u, body, extra_headers, "*/*", false);
-    if (!send_all(fd, req, idle(), aborted, res.error)) return res;
+    CURL* raw = curl_easy_init();
+    if (!raw) {
+        res.error = "curl_easy_init failed";
+        return res;
+    }
+    EasyHandle eh(raw);
 
-    HeadInfo hi;
-    std::string buf;
-    if (!read_headers(fd, hi, buf, idle(), aborted, res.error)) return res;
-    res.status = hi.status;
+    WriteCtx ctx;
+    ctx.body = &res.body;
+    ctx.cap = max_body_bytes;
+    ctx.aborted = &aborted;
 
-    bool no_body = (method == "HEAD") || hi.status == 204 || hi.status == 304;
-    size_t cap = (max_body_bytes > 0) ? max_body_bytes : kMaxBodyBytes;
-    read_body(fd, hi, no_body, buf, res.body, timeout_sec, aborted, res.error, cap);
+    SlistGuard sg;
+    setup_headers(sg, extra_headers, "*/*", !body.empty());
+
+    char errbuf[CURL_ERROR_SIZE] = {0};
+    curl_easy_setopt(raw, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(raw, CURLOPT_HTTPHEADER, sg.l);
+    curl_easy_setopt(raw, CURLOPT_CUSTOMREQUEST, method.c_str());
+    curl_easy_setopt(raw, CURLOPT_CONNECTTIMEOUT, timeout_sec);
+    // idle approximation: fail when the transfer stays below 1 byte/s
+    curl_easy_setopt(raw, CURLOPT_LOW_SPEED_LIMIT, 1L);
+    curl_easy_setopt(raw, CURLOPT_LOW_SPEED_TIME, timeout_sec);
+    curl_easy_setopt(raw, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(raw, CURLOPT_XFERINFOFUNCTION, xfer_cb);
+    curl_easy_setopt(raw, CURLOPT_XFERINFODATA, &ctx);
+    curl_easy_setopt(raw, CURLOPT_WRITEFUNCTION, write_cb);
+    curl_easy_setopt(raw, CURLOPT_WRITEDATA, &ctx);
+    curl_easy_setopt(raw, CURLOPT_ACCEPT_ENCODING, ""); // auto-decode gzip/br/zstd
+    curl_easy_setopt(raw, CURLOPT_ERRORBUFFER, errbuf);
+    if (const char* ca = find_ca_bundle()) curl_easy_setopt(raw, CURLOPT_CAINFO, ca);
+    if (g_insecure) {
+        curl_easy_setopt(raw, CURLOPT_SSL_VERIFYPEER, 0L);
+        curl_easy_setopt(raw, CURLOPT_SSL_VERIFYHOST, 0L);
+    }
+    if (!body.empty()) curl_easy_setopt(raw, CURLOPT_COPYPOSTFIELDS, body.c_str());
+
+    CURLcode rc = curl_easy_perform(raw);
+    long status = 0;
+    curl_easy_getinfo(raw, CURLINFO_RESPONSE_CODE, &status);
+    res.status = status;
+
+    if (rc == CURLE_OK) {
+        // done
+    } else if (rc == CURLE_WRITE_ERROR && ctx.overflow) {
+        res.error = "Response too large";
+    } else if (rc == CURLE_WRITE_ERROR || rc == CURLE_ABORTED_BY_CALLBACK) {
+        res.error = "aborted";
+    } else if (rc == CURLE_OPERATION_TIMEDOUT) {
+        res.error = "Timeout";
+    } else {
+        res.error = errbuf[0] ? errbuf : curl_easy_strerror(rc);
+    }
     return res;
-                        }
+}
 
-                        bool http_sse(const std::string& url, const std::string& body,
-                                      const HttpHeaderList& extra_headers,
-                                      const HttpAbortFn& aborted,
-                                      const std::function<void(const std::string&)>& on_event,
-                                      std::string& err, long& status) {
-                            status = 0;
-                            err.clear();
-                            Url u;
-                            if (!parse_url(url, u)) {
-                                err = "Invalid URL (only http:// is supported): " + url;
-                                return false;
-                            }
-                            int fd = tcp_connect(u, g_connect_timeout_sec, aborted, err);
-                            if (fd < 0) return false;
-                            Fd guard(fd);
+bool http_sse(const std::string& url, const std::string& body,
+              const HttpHeaderList& extra_headers,
+              const HttpAbortFn& aborted,
+              const std::function<void(const std::string&)>& on_event,
+              std::string& err, long& status) {
+    curl_init_once();
+    status = 0;
+    err.clear();
+    if (!valid_url(url)) {
+        err = "Invalid URL (only http:// and https:// are supported): " + url;
+        return false;
+    }
 
-                            // One overall deadline for headers + stream. Waiting for headers must be
-                            // allowed to take long: the server may not answer until the prompt has
-                            // been processed.
-                            const auto deadline = Clock::now() + std::chrono::seconds(g_sse_deadline_sec);
+    CURL* raw = curl_easy_init();
+    if (!raw) {
+        err = "curl_easy_init failed";
+        return false;
+    }
+    EasyHandle eh(raw);
 
-                            std::string req = build_request("POST", u, body, extra_headers, "text/event-stream", true);
-                            if (!send_all(fd, req, deadline, aborted, err)) return false;
+    WriteCtx ctx;
+    ctx.aborted = &aborted;
+    ctx.on_event = &on_event;
 
-                            HeadInfo hi;
-                            std::string buf;
-                            if (!read_headers(fd, hi, buf, deadline, aborted, err)) return false;
-                            status = hi.status;
+    SlistGuard sg;
+    setup_headers(sg, extra_headers, "text/event-stream", true);
 
-                            if (hi.status < 200 || hi.status >= 300) {
-                                // Error response: read the (usually small) body best-effort, including
-                                // what already arrived together with the headers. Short idle timeout.
-                                std::string eb, ignored;
-                                read_body(fd, hi, false, buf, eb, 2, aborted, ignored, 64 * 1024);
-                                if (eb.size() > 2000) eb.resize(2000);
-                                err = "HTTP " + std::to_string(hi.status) + (eb.empty() ? "" : ": " + eb);
-                                return false;
-                            }
+    char errbuf[CURL_ERROR_SIZE] = {0};
+    curl_easy_setopt(raw, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(raw, CURLOPT_HTTPHEADER, sg.l);
+    curl_easy_setopt(raw, CURLOPT_POST, 1L);
+    curl_easy_setopt(raw, CURLOPT_COPYPOSTFIELDS, body.c_str());
+    curl_easy_setopt(raw, CURLOPT_CONNECTTIMEOUT, g_connect_timeout_sec.load());
+    // idle approximation while the server processes the prompt
+    curl_easy_setopt(raw, CURLOPT_LOW_SPEED_LIMIT, 1L);
+    curl_easy_setopt(raw, CURLOPT_LOW_SPEED_TIME, g_connect_timeout_sec.load());
+    // one overall deadline covering headers + stream
+    curl_easy_setopt(raw, CURLOPT_TIMEOUT, g_sse_deadline_sec.load());
+    curl_easy_setopt(raw, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(raw, CURLOPT_XFERINFOFUNCTION, xfer_cb);
+    curl_easy_setopt(raw, CURLOPT_XFERINFODATA, &ctx);
+    curl_easy_setopt(raw, CURLOPT_WRITEFUNCTION, write_cb);
+    curl_easy_setopt(raw, CURLOPT_WRITEDATA, &ctx);
+    curl_easy_setopt(raw, CURLOPT_ACCEPT_ENCODING, "");
+    curl_easy_setopt(raw, CURLOPT_ERRORBUFFER, errbuf);
+    if (const char* ca = find_ca_bundle()) curl_easy_setopt(raw, CURLOPT_CAINFO, ca);
+    if (g_insecure) {
+        curl_easy_setopt(raw, CURLOPT_SSL_VERIFYPEER, 0L);
+        curl_easy_setopt(raw, CURLOPT_SSL_VERIFYHOST, 0L);
+    }
 
-                            // A single SSE line (the unterminated tail of `dec`) is
-                            // capped: without a limit, a server that never sends a
-                            // newline would grow `dec` until the 30-minute stream
-                            // deadline, and every read would rescan the whole buffer
-                            // (quadratic time). 16 MB is far beyond any real event.
-                            constexpr size_t kMaxSseLine = 16u * 1024 * 1024;
+    CURLcode rc = curl_easy_perform(raw);
+    long st = 0;
+    curl_easy_getinfo(raw, CURLINFO_RESPONSE_CODE, &st);
+    status = st;
 
-                            std::string dec;        // decoded bytes (after chunk decoding)
-                            size_t chunk_left = 0;
-                            int cstate = 0;         // chunk_decode state (0=header, 1=data, 2=CRLF)
-                            bool done = false;      // "[DONE]" seen
-                            bool chunk_end = false; // terminating chunk seen
-                            bool bad_chunk = false;
-                            bool got_data = false;  // at least one "data:" line seen
-                            bool line_overflow = false; // a line exceeded kMaxSseLine
-                            // How far into `dec` has already been scanned without a
-                            // '\n'. The unterminated tail never changes except by
-                            // appending, so the next scan resumes here instead of
-                            // rescanning the whole buffer from the start.
-                            size_t scanned = 0;
+    if (ctx.line_overflow) {
+        err = "SSE line too large";
+        return false;
+    }
+    if (st < 200 || st >= 300) {
+        // error response: report status plus a snippet of the body
+        const std::string& b = ctx.err_body;
+        err = "HTTP " + std::to_string(st) + (b.empty() ? "" : ": " + b.substr(0, 2000));
+        return false;
+    }
 
-                            // Hands complete "data:" lines in `dec` to on_event. With final_flush an
-                            // unterminated last line is processed as well.
-                            auto parse_lines = [&](bool final_flush) {
-                                if (final_flush && !dec.empty() && dec.back() != '\n') dec += '\n';
-                                size_t start = 0;
-                                while (!done) {
-                                    size_t e = dec.find('\n', scanned);
-                                    if (e == std::string::npos) {
-                                        scanned = dec.size(); // remember: nothing left to scan
-                                        break;
-                                    }
-                                    if (e - start > kMaxSseLine) {
-                                        line_overflow = true;
-                                        break;
-                                    }
-                                    std::string line = dec.substr(start, e - start);
-                                    start = e + 1;
-                                    scanned = start;
-                                    if (!line.empty() && line.back() == '\r') line.pop_back();
-                                    if (line.compare(0, 5, "data:") != 0) continue;
-                                    got_data = true;
-                                    std::string payload = line.substr(5);
-                                    if (!payload.empty() && payload[0] == ' ') payload.erase(0, 1);
-                                    if (payload == "[DONE]") {
-                                        done = true;
-                                        break;
-                                    }
-                                    on_event(payload);
-                                }
-                                dec.erase(0, start);
-                                scanned = (scanned >= start) ? scanned - start : 0;
-                            };
+    // Transfer errors take precedence over received data: an abort after
+    // some chunks is still an abort, not a successful stream.
+    if (rc != CURLE_OK) {
+        if (rc == CURLE_OPERATION_TIMEDOUT) err = "Stream timeout";
+        else if (rc == CURLE_WRITE_ERROR || rc == CURLE_ABORTED_BY_CALLBACK) err = "aborted";
+        else err = errbuf[0] ? errbuf : curl_easy_strerror(rc);
+        return false;
+    }
 
-                            // chunk-decode buf (incl. leftovers from the header phase), then parse lines
-                            auto pump = [&]() {
-                                if (hi.chunked) {
-                                    ChunkResult cr = chunk_decode(buf, dec, chunk_left, cstate);
-                                    if (cr == ChunkResult::Bad) bad_chunk = true;
-                                    if (cr == ChunkResult::Done) {
-                                        chunk_end = true;
-                                        buf.clear();
-                                    }
-                                } else if (!buf.empty()) {
-                                    dec += buf;
-                                    buf.clear();
-                                }
-                                parse_lines(chunk_end);
-                            };
+    // process the unterminated tail (servers that close without [DONE])
+    parse_sse_lines(ctx, true);
 
-                            for (;;) {
-                                pump(); // process available data first (incl. leftovers from the header phase)
-                                if (bad_chunk) {
-                                    err = "Invalid chunked encoding";
-                                    return false;
-                                }
-                                if (line_overflow) {
-                                    err = "SSE line too large";
-                                    return false;
-                                }
-                                if (done) return true;
-                                if (dec.size() > kMaxSseLine) {
-                                    err = "SSE line too large";
-                                    return false;
-                                }
-                                if (chunk_end) {
-                                    if (!got_data) {
-                                        err = "Empty response (no SSE data)";
-                                        return false;
-                                    }
-                                    return true;
-                                }
-                                Recv r = recv_wait(fd, buf, deadline, aborted);
-                                if (r == Recv::Data) continue;
-                                if (r == Recv::Closed && !hi.chunked) {
-                                    // close-delimited response: an orderly close is the end of the stream
-                                    pump();
-                                    parse_lines(true);
-                                    if (line_overflow) {
-                                        err = "SSE line too large";
-                                        return false;
-                                    }
-                                    if (done || got_data) return true;
-                                    err = "Empty response (no SSE data)";
-                                    return false;
-                                }
-                                err = (r == Recv::Timeout) ? "Stream timeout" : recv_error(r, "stream");
-                                return false;
-                            }
-                                      }
+    if (ctx.done || ctx.got_data) return true;
+    err = "Empty response (no SSE data)";
+    return false;
+}

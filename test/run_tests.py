@@ -38,6 +38,7 @@ TUI_SUITES = [
     "suites/tui/tui_skills_test.py",
     "suites/tui/tui_idle_silence_test.py",
     "suites/tui/tui_set_test.py",
+    "suites/tui/tui_tls_test.py",
     "suites/tui/tui_queue_test.py",
     "suites/tui/tui_context_test.py",
     "suites/tui/tui_context_compaction_test.py",
@@ -61,6 +62,10 @@ def build() -> bool:
     proc = subprocess.run(["make", "all", "dynamic"], cwd=ROOT,
                           capture_output=True, text=True)
     out = proc.stdout + proc.stderr
+    # lto-wrapper noise from the Alpine prebuilt static libs (their recorded
+    # assembler options differ from ours): cosmetic, not a code warning.
+    out = "\n".join(l for l in out.splitlines()
+                    if not l.startswith("lto-wrapper: warning:"))
     if proc.returncode != 0:
         print(out)
         print("build FAILED")

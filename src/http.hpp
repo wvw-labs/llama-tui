@@ -1,9 +1,10 @@
-// Minimal HTTP/1.1 client over POSIX sockets (http:// only, no TLS).
-// Supports: normal request/response (incl. chunked) and SSE streaming.
+// Minimal HTTP client on top of statically linked libcurl (http:// and
+// https:// alike; libcurl handles TLS, chunked transfer and content-encoding).
+// Supports: normal request/response and SSE streaming.
 //
-// Every blocking wait (connect, send, recv) is sliced into short polls that
-// check the optional `aborted` callback, so a caller can cancel promptly.
-// (Only DNS resolution via getaddrinfo() cannot be interrupted.)
+// The optional `aborted` callback is checked in libcurl's write and progress
+// callbacks, so a caller can cancel promptly - also while no data arrives
+// (e.g. during prompt processing).
 #pragma once
 
 #include <string>
@@ -38,6 +39,15 @@ void http_set_connect_timeout(long sec);
 void http_set_sse_deadline(long sec);
 long http_connect_timeout();
 long http_sse_deadline();
+
+// TLS overrides for the statically linked libcurl (LLAMA_TUI_CA_BUNDLE /
+// LLAMA_TUI_INSECURE, changeable at runtime via /set). CA_BUNDLE points at a
+// PEM bundle (or a single self-signed cert); INSECURE skips verification
+// entirely (curl -k semantics) - for self-signed servers.
+void http_set_ca_bundle(const std::string& path);
+void http_set_insecure(bool on);
+std::string http_ca_bundle();
+bool http_insecure();
 
 // Synchronous request. timeout_sec applies to connect and to every wait for
 // data (idle timeout). If `aborted` returns true the request is cancelled

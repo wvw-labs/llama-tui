@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <clocale>
 #include <string>
 #include <fstream>
 #include <unistd.h>
@@ -90,6 +91,8 @@ namespace {
                 "  --plain          print one plain-text snapshot and exit\n"
                 "  --watch          print plain-text snapshots every --interval (like watch)\n"
                 "  --no-color       disable ANSI colors\n"
+        "Env: LLAMA_STATS_CA_BUNDLE=F  PEM CA bundle (or single cert) for TLS\n"
+        "     LLAMA_STATS_INSECURE=1   skip TLS verification (self-signed)\n"
                 "  -h, --help       show this help and exit\n"
                 "  -V, --version    show version and exit\n"
                 "\n"
@@ -206,6 +209,15 @@ namespace {
 } // namespace
 
 int main(int argc, char** argv) {
+    // UTF-8 aware wcwidth() for the cell-width aware layout (same as llama-tui)
+    std::setlocale(LC_CTYPE, "");
+    // TLS overrides (same semantics as llama-tui's LLAMA_TUI_CA_BUNDLE / _INSECURE)
+    if (const char* ca = std::getenv("LLAMA_STATS_CA_BUNDLE")) http_set_ca_bundle(ca);
+    if (const char* ins = std::getenv("LLAMA_STATS_INSECURE")) {
+        std::string v = ins;
+        for (auto& c : v) c = (char)std::tolower((unsigned char)c);
+        http_set_insecure(v == "1" || v == "true" || v == "yes" || v == "on");
+    }
     Options o;
     std::string err;
     if (!parse_args(argc, argv, o, err)) {

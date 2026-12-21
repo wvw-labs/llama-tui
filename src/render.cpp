@@ -22,8 +22,9 @@ namespace {
         std::string label(const std::string& t) const { return paint("36", t); }
     };
 
-    // Length in display columns: ANSI escape sequences do not count, and
-    // multi-byte UTF-8 counts once per code point (not per byte).
+    // Length in display columns: ANSI escape sequences do not count, and each
+    // code point counts by its terminal cell width (CJK/emoji = 2, combining
+    // marks = 0) - the same rule llama-tui uses, via sanitize.hpp.
     size_t visible_len(const std::string& s) {
         size_t n = 0;
         for (size_t i = 0; i < s.size();) {
@@ -35,12 +36,12 @@ namespace {
             } else if (c < 0x80) {
                 n++;
                 i++;
-            } else if ((c & 0xC0) != 0x80) {
-                n++; // start of a multi-byte sequence
-                i++;
-                while (i < s.size() && ((unsigned char)s[i] & 0xC0) == 0x80) i++; // continuation bytes
             } else {
-                i++; // stray continuation byte
+                uint32_t cp;
+                size_t len;
+                mj::utf8_decode(s, i, cp, len);
+                n += (size_t)std::max(0, char_cells(cp));
+                i += len;
             }
         }
         return n;
@@ -58,11 +59,12 @@ namespace {
                 i = (j == std::string::npos) ? s.size() : j + 1;
                 continue;
             }
-            size_t cp_len = 1;
-            if ((c & 0xE0) == 0xC0) cp_len = 2;
-            else if ((c & 0xF0) == 0xE0) cp_len = 3;
-            else if ((c & 0xF8) == 0xF0) cp_len = 4;
-            cols++;
+            uint32_t cp;
+            size_t cp_len;
+            mj::utf8_decode(s, i, cp, cp_len);
+            int cw = char_cells(cp);
+            if ((long long)cols + cw > (long long)w) break; // never split a wide char across the edge
+            cols += cw;
             i += cp_len;
         }
         return s.substr(0, i);

@@ -1,8 +1,10 @@
 # llama-tui
 
 A lean TUI chat client for [llama.cpp](https://github.com/ggml-org/llama.cpp)'s
-`llama-server` – written in pure C++17 **without external dependencies**
-(only POSIX sockets, termios and ANSI escape codes).
+`llama-server` – written in pure C++17. All HTTP traffic (`http://` and
+`https://` alike) runs through **statically linked libcurl** (with OpenSSL,
+zlib, zstd, …): the binaries stay fully static, with no runtime dependency
+and no external processes. `make deps` fetches the static libs once.
 
 The project builds **two standalone static binaries** that share the same
 `http`/`json` libraries (no code duplication):
@@ -72,8 +74,10 @@ with `make screenshots-live` / `python3 test/tools/capture_screenshots.py
   `reasoning_content` and watches for repetition. When the same sentence
   shows up `LLAMA_TUI_LOOP_REPEAT` times (default 4, `0` = off) within a
   window of recent reasoning units, the stream is cut off and the model is
-  told: *"Genug nachgedacht, jetzt wird gearbeitet."* – after which it
-  answers directly (up to 3 nudges per turn).
+  nudged (default: *"Enough thinking - get to work. Answer directly and
+  briefly, no further reasoning."*, configurable via `LLAMA_TUI_LOOP_NUDGE`
+  / `/set LOOP_NUDGE=...`) – after which it answers directly (up to 3
+  nudges per turn).
 - **Client-side skills**: Claude-compatible skills (`.claude/skills/<name>/SKILL.md`
   with YAML frontmatter) in the current working directory are merged into the
   server's skills list result, and the read tool is answered from disk first –
@@ -134,12 +138,24 @@ with `make screenshots-live` / `python3 test/tools/capture_screenshots.py
 ## Build
 
 ```sh
+# one-time, on the build machine (Alpine):
+apk add gcc g++ make perl curl-static curl-dev openssl-dev \
+       zlib-static zstd-static c-ares-dev libidn2-static libunistring-static \
+       libpsl-static nghttp2-static brotli-static
+
+make deps       # once: populate .deps/lib (system libs first, APK fallback,
+                # OpenSSL + libpsl built from source)
 make            # both static binaries: llama-tui + llama-stats (default)
 make release    # static + stripped (smaller)
 make dynamic    # dynamically linked (for development only)
 ```
 
-Requires only `g++` (C++17) and `make`. No other packages.
+Requires `g++` (C++17) and `make`; `make deps` populates `.deps/lib/` -
+preferably from system-installed static libs (the `apk add` list below),
+falling back to fetching Alpine packages, and always builds OpenSSL from
+source (no static Alpine package; needs `perl`). See
+`scripts/fetch-deps.sh`. On other distros drop the equivalent static `.a`
+files into `.deps/lib/`.
 
 The default build is **statically linked** (`-static-pie`): the binary has
 no runtime dependencies and therefore runs on any Linux distribution – not just
@@ -181,6 +197,10 @@ LLAMA_TUI_API_KEY=*** ./llama-tui      # if llama-server runs with an API key
 | `LLAMA_TUI_SSE_TIMEOUT`     | `1800`  | overall deadline of one chat stream in s |
 | `LLAMA_TUI_SCROLLBACK`      | `50000` | max chat lines kept in the scrollback (`0` = unlimited) |
 | `LLAMA_TUI_LOOP_REPEAT`     | `4`     | thinking-loop guard: same reasoning sentence this often cuts the thinking off (`0` = off) |
+| `LLAMA_TUI_LOOP_NUDGE`      | –       | message sent to the model when the loop guard cuts off looping reasoning (default: "Enough thinking - get to work. …") |
+| `LLAMA_TUI_CA_BUNDLE`       | –       | PEM CA bundle (or a single cert) for TLS verification; overrides the system store |
+| `LLAMA_TUI_INSECURE`        | –       | `1` = skip TLS verification (self-signed servers; `curl -k` semantics) |
+| `LLAMA_TUI_DEBUG_REQUESTS`  | –       | append every chat request (JSON per line) to this file |
 | `LLAMA_TUI_CONTEXT_FILE`    | –       | load this file as project context instead of `CLAUDE.md` + `AGENTS.md` (`/dev/null` disables it) |
 
 The server must be started with `--jinja` (for tool calls) and optionally
@@ -215,7 +235,7 @@ llama-server -m model.gguf --jinja --tools all
 | `/queue`             | list the queued prompts (`/queue rm <n>` removes one) |
 | `/save`              | save the chat to `chats/<date>/` (`/save X`: last `X` messages, `/save X code`: last `X` code blocks, `/save code`: all code blocks) |
 | `/set`               | list the current settings                     |
-| `/set NAME=value`    | change a setting at runtime: `URL`, `API_KEY`, `HTTP_TIMEOUT`, `TOOL_TIMEOUT`, `MAX_TOOL_ROUNDS`, `CONNECT_TIMEOUT`, `SSE_TIMEOUT`, `SCROLLBACK`, `LOOP_REPEAT` (case-insensitive, optional `LLAMA_TUI_` prefix; `URL` reconnects, `/set API_KEY=` stays out of the input history) |
+| `/set NAME=value`    | change a setting at runtime: `URL`, `API_KEY`, `HTTP_TIMEOUT`, `TOOL_TIMEOUT`, `MAX_TOOL_ROUNDS`, `CONNECT_TIMEOUT`, `SSE_TIMEOUT`, `SCROLLBACK`, `LOOP_REPEAT`, `LOOP_NUDGE`, `CA_BUNDLE`, `INSECURE` (case-insensitive, optional `LLAMA_TUI_` prefix; `URL` reconnects, `/set API_KEY=` stays out of the input history) |
 | `/clear`             | delete chat history, `/run` queue and screen  |
 | `/quit` `/q` `/exit` | exit the app                                  |
 
@@ -330,6 +350,8 @@ No estimates. Shown in the SERVER section and in the JSON snapshot
 ./llama-stats http://llama-cpp:8080      # URL as argument
 LLAMA_STATS_URL=http://host:8080 ./llama-stats
 LLAMA_STATS_API_KEY=*** ./llama-stats
+LLAMA_STATS_CA_BUNDLE=/path/ca.pem ./llama-stats   # TLS: custom CA bundle
+LLAMA_STATS_INSECURE=1 ./llama-stats               # TLS: skip verification
 ./llama-stats --help
 ```
 
@@ -381,8 +403,14 @@ binaries.
 
 ## Notes
 
-- Only `http://` is supported (no TLS). For HTTPS, put a local reverse proxy
-  (e.g. caddy/nginx) in front.
+- HTTP is libcurl, statically linked - `http://` and `https://` take the same
+  code path. TLS verification uses the system CA bundle (probed at runtime:
+  Debian/Ubuntu/Alpine/Arch, RHEL/Fedora, openSUSE paths; overridable with
+  `SSL_CERT_FILE`/`CURL_CA_BUNDLE`, `LLAMA_TUI_CA_BUNDLE` or `/set CA_BUNDLE=`).
+  Self-signed server? `LLAMA_TUI_INSECURE=1` or `/set INSECURE=1` skips
+  verification (`curl -k` semantics). The static libs are fetched once with
+  `make deps` (Alpine packages + a source-built OpenSSL; see
+  `scripts/fetch-deps.sh`).
 - Secrets stay out of argv and the input history: `llama-stats` takes the API
   key from `--api-key-file` or `LLAMA_STATS_API_KEY` (never `--api-key` on the
   command line), and `/set API_KEY=...` is kept out of the input history so

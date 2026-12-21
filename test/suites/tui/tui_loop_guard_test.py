@@ -4,7 +4,7 @@
 loopreason_server streams reasoning that cycles through six sentences and
 never reaches an answer. The guard must:
   1. detect the repetition and cut the reasoning off (info line on screen),
-  2. send the nudge "Genug nachgedacht, jetzt wird gearbeitet." in a
+  2. send the nudge "Enough thinking - get to work." in a
      follow-up request (the mock only answers properly when it sees it),
   3. then let the direct answer through.
 """

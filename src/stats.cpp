@@ -124,6 +124,7 @@ Snapshot Collector::collect() {
     // --- /slots ---------------------------------------------------------
     HttpResult sl = get("/slots");
     long total_decoded = 0;
+    bool slots_ok = false;
     if (sl.ok()) {
         std::string err;
         mj::Value v = parse_json(sl.body, err);
@@ -134,6 +135,7 @@ Snapshot Collector::collect() {
         } else {
             s.raw_slots = v;
             s.has_slots = true;
+            slots_ok = true;
             std::set<long> seen_ids; // slot ids present in this response (for pruning)
             for (const mj::Value& item : s.raw_slots.arr) {
                 SlotInfo si;
@@ -197,7 +199,9 @@ Snapshot Collector::collect() {
         s.slots_error = status_err(sl);
         if (sl.status == 401 || sl.status == 403) s.slots_error += " (unauthorized - set --api-key?)";
     }
-    note_history(now, total_decoded);
+    // Only record a sample when /slots actually answered: a 0 sample from a
+    // failed poll would drag the fallback live rate down.
+    if (slots_ok) note_history(now, total_decoded);
 
     // --- live rate over the sliding window ------------------------------
     // Preferred: sum of the per-slot rates of busy slots (works without

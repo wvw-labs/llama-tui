@@ -1,6 +1,8 @@
 CXX ?= g++
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra
-LDFLAGS ?= -pthread
+# -Wa,--noexecstack: the Alpine static libs record that assembler option in
+# their LTO objects; passing it at link time too keeps lto-wrapper quiet.
+LDFLAGS ?= -pthread -Wa,--noexecstack
 
 # Build hardening (always on, on top of whatever CXXFLAGS/LDFLAGS the user
 # passes):
@@ -15,6 +17,13 @@ HARDENING_LD  := -Wl,-z,relro,-z,now
 # Shared libraries (identical for both binaries - no code duplication).
 LIB_SRC := src/http.cpp
 LIB_HDR := src/http.hpp src/json.hpp
+
+# Static libcurl (+ OpenSSL, zlib, zstd, c-ares, idn2, psl, nghttp2, brotli)
+# for the HTTP layer - http:// and https:// alike, no runtime dependency and
+# no forked curl binary. `make deps` populates .deps/lib/ once (see
+# scripts/fetch-deps.sh). --start-group resolves the mutual dependencies.
+CURL_LIBS := -Wl,--start-group $(wildcard .deps/lib/*.a) -Wl,--end-group
+CURL_INC  := -I.deps/x/usr/include
 
 # llama-tui: chat client
 TUI_SRC := src/main.cpp
@@ -44,11 +53,11 @@ STATIC_FLAGS := -static-pie
 all: llama-tui llama-stats
 
 llama-tui: $(TUI_SRC) $(LIB_SRC) $(LIB_HDR)
-	$(CXX) $(CXXFLAGS) $(HARDENING_CXX) $(STATIC_FLAGS) $(LDFLAGS) $(HARDENING_LD) -o $@ $(TUI_SRC) $(LIB_SRC)
+	$(CXX) $(CXXFLAGS) $(CURL_INC) $(HARDENING_CXX) $(STATIC_FLAGS) $(LDFLAGS) $(HARDENING_LD) -o $@ $(TUI_SRC) $(LIB_SRC) $(CURL_LIBS)
 
 # Standalone static binary for the dashboard; shares http/json with llama-tui.
 llama-stats: $(STATS_SRC) $(LIB_SRC) $(LIB_HDR) $(STATS_HDR)
-	$(CXX) $(CXXFLAGS) $(HARDENING_CXX) $(STATIC_FLAGS) $(LDFLAGS) $(HARDENING_LD) -o $@ $(STATS_SRC) $(LIB_SRC)
+	$(CXX) $(CXXFLAGS) $(CURL_INC) $(HARDENING_CXX) $(STATIC_FLAGS) $(LDFLAGS) $(HARDENING_LD) -o $@ $(STATS_SRC) $(LIB_SRC) $(CURL_LIBS)
 
 # Release build: static + stripped (smaller)
 release: all
@@ -58,12 +67,16 @@ release: all
 # Each has its own output name so it never shadows the static binary in make's
 # up-to-date check.
 llama-tui-dynamic: $(TUI_SRC) $(LIB_SRC) $(LIB_HDR)
-	$(CXX) $(CXXFLAGS) $(HARDENING_CXX) $(LDFLAGS) $(HARDENING_LD) -o $@ $(TUI_SRC) $(LIB_SRC)
+	$(CXX) $(CXXFLAGS) $(CURL_INC) $(HARDENING_CXX) $(LDFLAGS) $(HARDENING_LD) -o $@ $(TUI_SRC) $(LIB_SRC) $(CURL_LIBS)
 
 llama-stats-dynamic: $(STATS_SRC) $(LIB_SRC) $(LIB_HDR) $(STATS_HDR)
-	$(CXX) $(CXXFLAGS) $(HARDENING_CXX) $(LDFLAGS) $(HARDENING_LD) -o $@ $(STATS_SRC) $(LIB_SRC)
+	$(CXX) $(CXXFLAGS) $(CURL_INC) $(HARDENING_CXX) $(LDFLAGS) $(HARDENING_LD) -o $@ $(STATS_SRC) $(LIB_SRC) $(CURL_LIBS)
 
 dynamic: llama-tui-dynamic llama-stats-dynamic
+
+# Fetch the static libraries the HTTP layer links against (once).
+deps:
+	sh scripts/fetch-deps.sh
 
 clean:
 	rm -f llama-tui llama-tui-dynamic llama-stats llama-stats-dynamic
@@ -84,4 +97,4 @@ screenshots: llama-tui-dynamic
 screenshots-live: llama-tui-dynamic
 	python3 test/tools/capture_screenshots.py --live
 
-.PHONY: all release dynamic clean test screenshots screenshots-live
+.PHONY: all release dynamic deps clean test screenshots screenshots-live

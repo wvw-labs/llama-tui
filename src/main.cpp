@@ -12,7 +12,8 @@
 //   (usage + timings chunks, requested via stream_options include_usage)
 //   + /props. No /metrics dependency.
 //
-// No external dependencies: sockets, termios, ANSI escape codes.
+// No external dependencies: sockets, termios, ANSI escape codes. https://
+// URLs are served by a curl child process (the only runtime dependency).
 //
 // Threading model:
 //   UI thread    - owns all UI state (g_lines, g_input, ...), renders, reads keys.
@@ -138,6 +139,16 @@ static std::atomic<long> g_tool_timeout{120};     // tool execution via POST /to
 static std::atomic<int> g_max_tool_rounds{300};    // tool-call rounds per chat turn (300)
 static std::atomic<long> g_loop_repeat{4};         // thinking-loop guard: same reasoning unit
                                                    // this often in the window -> cut off (0 = off)
+// Nudge message sent to the model when the loop guard cuts off looping
+// reasoning (LLAMA_TUI_LOOP_NUDGE / /set LOOP_NUDGE). Mutex-protected like
+// the API key: written by /set, read by the chat worker.
+static const char* kDefaultLoopNudge = "Enough thinking - get to work. Answer directly and briefly, no further reasoning.";
+static std::mutex g_nudge_mtx;
+static std::string g_loop_nudge = kDefaultLoopNudge;
+static std::string get_loop_nudge() {
+    std::lock_guard<std::mutex> l(g_nudge_mtx);
+    return g_loop_nudge.empty() ? std::string(kDefaultLoopNudge) : g_loop_nudge;
+}
 static std::atomic<size_t> g_scrollback{50000};   // max chat lines kept in the scrollback (50000; 0 = unlimited)
 
 // API key (from LLAMA_TUI_API_KEY, overridable via /set API_KEY=...). Mutex-
@@ -216,6 +227,14 @@ static std::string trim_ws(const std::string& s) {
     return s.substr(b, e - b);
 }
 
+// Length of the URL scheme prefix (0 when unsupported). Both http:// and
+// https:// are accepted; callers that normalize user input append http://.
+static size_t scheme_len(const std::string& s) {
+    if (s.compare(0, 8, "https://") == 0) return 8;
+    if (s.compare(0, 7, "http://") == 0) return 7;
+    return 0;
+}
+
 // True when the command sets the API key ("/set API_KEY=...", any case and
 // with an optional LLAMA_TUI_ prefix - the same normalisation handle_set uses).
 // Such commands are kept out of the input history: otherwise the up-arrow
@@ -231,28 +250,10 @@ static bool sets_api_key(const std::string& text) {
     return name == "API_KEY";
 }
 
-// Rough width table, only used when wcwidth() has no answer (e.g. glibc in the
-// "C" locale returns -1 for every non-ASCII character).
-static int fallback_width(uint32_t cp) {
-    if ((cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x200B && cp <= 0x200F) ||
-        (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0x20D0 && cp <= 0x20FF)) return 0;
-    if ((cp >= 0x1100 && cp <= 0x115F) || (cp >= 0x2E80 && cp <= 0xA4CF) ||
-        (cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0xF900 && cp <= 0xFAFF) ||
-        (cp >= 0xFE30 && cp <= 0xFE6F) || (cp >= 0xFF00 && cp <= 0xFF60) ||
-        (cp >= 0xFFE0 && cp <= 0xFFE6) || (cp >= 0x1F300 && cp <= 0x1F64F) ||
-        (cp >= 0x1F900 && cp <= 0x1F9FF) || (cp >= 0x20000 && cp <= 0x3FFFD)) return 2;
-    return 1;
-}
-
-// Display width in terminal cells (emoji/CJK = 2, combining marks = 0).
+// Display width in terminal cells (emoji/CJK = 2, combining marks = 0) comes
+// from sanitize.hpp, shared with llama-stats so both count cells identically.
 // Important: the terminal counts cells, not codepoints - otherwise a line
 // with emoji exceeds the width, wraps and corrupts the screen layout.
-static int char_cells(uint32_t cp) {
-    if (cp < 0x20 || (cp >= 0x7F && cp < 0xA0)) return 0;
-    if (cp < 0x7F) return 1;
-    int w = wcwidth((wchar_t)cp);
-    return w >= 0 ? w : fallback_width(cp);
-}
 
 static size_t cell_count(const std::string& s) {
     size_t cells = 0;
@@ -399,6 +400,15 @@ static size_t g_input_pos = 0; // cursor position in g_input (byte offset, alway
 static std::vector<std::string> g_history;
 static int g_hist_idx = -1; // -1 = new input
 static std::string g_hist_tmp;
+
+// Input history is capped so hours-long sessions do not grow it without
+// bound; consecutive duplicates are collapsed.
+static const size_t kMaxHistory = 500;
+static void push_history(const std::string& text) {
+    if (!g_history.empty() && g_history.back() == text) return;
+    g_history.push_back(text);
+    if (g_history.size() > kMaxHistory) g_history.erase(g_history.begin());
+}
 static std::string g_perf = "Performance: -";
 static size_t g_scroll = 0;      // rows scrolled up from the bottom of the chat
 static size_t g_last_total = 0;  // total wrapped rows at the last render
@@ -485,7 +495,7 @@ static void load_context_files() {
         if (text.find_first_not_of(" \t\r\n") == std::string::npos) continue; // empty
         std::string shown = fmt_size(text.size());
         if (text.size() > kMaxContextBytes) {
-            text.resize(kMaxContextBytes);
+            text = utf8_truncate(text, kMaxContextBytes); // never split a codepoint
             text += "\n[... truncated ...]";
             shown += " truncated";
         }
@@ -739,6 +749,7 @@ struct ServerInfo {
     std::string model, model_short, model_path, build_info;
     int n_ctx = 0;
     int total_slots = 0;
+    int n_models = 0; // models offered by /v1/models (we use the first one)
     std::vector<mj::Value> tools;
 };
 
@@ -773,6 +784,7 @@ static bool fetch_server_info(ServerInfo& si, std::string& err) {
             const mj::Value* data = mv.find("data");
             if (!data) data = mv.find("models");
             if (data && data->is_array() && !data->arr.empty()) {
+                si.n_models = (int)data->arr.size();
                 const mj::Value& first = data->arr[0];
                 for (const char* key : {"id", "name", "model"}) {
                     if (const mj::Value* id = first.find(key)) {
@@ -840,6 +852,8 @@ static void connect_job(bool startup) {
         (!si.build_info.empty() ? (" · build " + si.build_info) : "") +
         " · " + std::to_string(si.total_slots) + " slots" +
         " · n_ctx " + std::to_string(si.n_ctx), 32);
+        if (si.n_models > 1) push_line("Note: server offers " + std::to_string(si.n_models) +
+            " models - using " + si.model_short, 33);
         if (startup) push_line("/help for commands · ENTER send · CTRL+C abort · /quit exit", 90);
     } else {
         push_line("Connection failed: " + err, 31);
@@ -941,7 +955,14 @@ static bool is_skills_read_tool(const std::string& tool) {
     return tool == "skills_read" || tool == "read";
 }
 
-// Execute a tool and return its result text. Skills are handled client-side
+// Tool results can be large (file reads, command output). The 4 MB cap for
+// status-endpoint JSON is too small here; the result is truncated to 4000
+// chars for display/history anyway, so a generous transport cap is fine.
+static const size_t kToolResultCap = 32u * 1024 * 1024;
+
+// Execute a tool and return its result text. `url` is captured by the caller:
+// the chat worker fixes it at turn start so a /connect mid-turn does not split
+// stream and tool calls across servers. Skills are handled client-side
 // (shared by the chat worker's tool loop and the interactive /tools path):
 // the read tool is answered from .claude/skills in the CWD first and only
 // falls back to the server when the skill is not present locally;
@@ -969,7 +990,7 @@ static std::string call_tool(const std::string& url, const std::string& tool,
         body["tool"] = mj::mkStr(tool);
         body["params"] = params;
         HttpResult r = http_request(url + "/tools", "POST", mj::dump(body),
-                                    auth_headers(), g_tool_timeout, is_aborted, kHttpJsonBodyCap);
+                                    auth_headers(), g_tool_timeout, is_aborted, kToolResultCap);
         if (r.ok()) {
             bool have_plain = false;
             try {
@@ -1433,8 +1454,8 @@ static size_t clear_queue() {
 // since continuation bytes are never <= 0x7F) and counted in a sliding
 // window. When the same unit (>= kMinUnit chars) shows up kRepeat times or
 // more in the window, the model is going in circles: run_chat_turn() cuts
-// the stream off and sends the nudge "Genug nachgedacht, jetzt wird
-// gearbeitet." Threshold via LLAMA_TUI_LOOP_REPEAT / /set LOOP_REPEAT
+// the stream off and sends the nudge (LLAMA_TUI_LOOP_NUDGE / /set
+// LOOP_NUDGE). Threshold via LLAMA_TUI_LOOP_REPEAT / /set LOOP_REPEAT
 // (0 = off).
 struct ThinkingLoopGuard {
     static constexpr size_t kWindow  = 48;  // units considered at once
@@ -1565,6 +1586,16 @@ static void run_chat_turn() {
         mj::Value marr = mj::mkArr();
         for (const auto& m : msgs) marr.push(m);
         req["messages"] = marr;
+        // Debug: dump every request to LLAMA_TUI_DEBUG_REQUESTS (one JSON
+        // object per line) to see exactly what the model is fed.
+        if (const char* dbg = std::getenv("LLAMA_TUI_DEBUG_REQUESTS")) {
+            if (FILE* df = std::fopen(dbg, "a")) {
+                std::string line = mj::dump(req);
+                std::fwrite(line.data(), 1, line.size(), df);
+                std::fputc('\n', df);
+                std::fclose(df);
+            }
+        }
         req["stream"] = mj::mkBool(true);
         // Ask for the usage counters in a final stream chunk.
         mj::Value so = mj::mkObj();
@@ -1688,10 +1719,13 @@ static void run_chat_turn() {
             mj::Value am = make_assistant(content);
             if (!reasoning.empty()) am["reasoning_content"] = mj::mkStr(reasoning);
             msgs.push_back(am);
+            // System role, not user: the nudge repeats (up to 3x per turn,
+            // and across turns in the history). As a user message the model
+            // counts it as "the user repeating themselves"; as system it is
+            // just an instruction.
             mj::Value um = mj::mkObj();
-            um["role"] = mj::mkStr("user");
-            um["content"] = mj::mkStr("Genug nachgedacht, jetzt wird gearbeitet. "
-                                      "Antworte jetzt direkt und knapp - kein weiteres Reasoning.");
+            um["role"] = mj::mkStr("system");
+            um["content"] = mj::mkStr(get_loop_nudge());
             msgs.push_back(um);
             continue;
         }
@@ -2006,6 +2040,10 @@ static void show_settings() {
              (g_scrollback.load() == 0 ? " (unlimited)" : " lines"), 36);
     add_line("  LOOP_REPEAT     = " + std::to_string(g_loop_repeat.load()) +
              (g_loop_repeat.load() < 2 ? " (off)" : ""), 36);
+    add_line("  LOOP_NUDGE       = " + get_loop_nudge(), 36);
+    std::string ca = http_ca_bundle();
+    add_line("  CA_BUNDLE       = " + (ca.empty() ? std::string("(auto)") : ca), 36);
+    add_line("  INSECURE        = " + std::string(http_insecure() ? "on" : "off"), 36);
 }
 
 // /set NAME=value - override a setting at runtime. NAME may carry the
@@ -2029,14 +2067,15 @@ static void handle_set(const std::string& arg) {
         if (g_busy.load()) { add_line("Busy - please wait for the current response.", 33); return; }
         // Same normalization/validation as /connect.
         std::string url = value;
-        if (url.compare(0, 7, "http://") != 0) url = "http://" + url;
-        while (url.size() > 7 && url.back() == '/') url.pop_back();
-        bool bad = url.size() <= 7;
-        for (size_t i = 7; i < url.size() && !bad; i++) {
+        if (scheme_len(url) == 0) url = "http://" + url;
+        while (url.size() > 1 && url.back() == '/') url.pop_back();
+        size_t sl = scheme_len(url);
+        bool bad = sl == 0 || url.size() <= sl;
+        for (size_t i = sl; i < url.size() && !bad; i++) {
             unsigned char c = (unsigned char)url[i];
             if (c <= 0x20 || c == 0x7F) bad = true;
         }
-        if (bad) { add_line("Invalid URL: " + value + " (only http:// is supported)", 31); return; }
+        if (bad) { add_line("Invalid URL: " + value + " (only http:// and https:// are supported)", 31); return; }
         set_url(url);
         add_line("URL set to " + url, 32);
         add_line("Connecting to " + url + " ...", 90);
@@ -2050,13 +2089,26 @@ static void handle_set(const std::string& arg) {
         return;
     }
 
+    if (name == "LOOP_NUDGE") { // string setting, not numeric
+        std::lock_guard<std::mutex> l(g_nudge_mtx);
+        g_loop_nudge = value.empty() ? std::string(kDefaultLoopNudge) : value;
+        add_line("LOOP_NUDGE = " + g_loop_nudge, 32);
+        return;
+    }
+    if (name == "CA_BUNDLE") { // string setting: PEM bundle path, empty = auto
+        http_set_ca_bundle(value);
+        add_line(value.empty() ? "CA_BUNDLE = (auto)" : "CA_BUNDLE = " + value, 32);
+        return;
+    }
+
     bool numeric = (name == "HTTP_TIMEOUT" || name == "TOOL_TIMEOUT" || name == "MAX_TOOL_ROUNDS" ||
                     name == "CONNECT_TIMEOUT" || name == "SSE_TIMEOUT" || name == "SCROLLBACK" ||
-                    name == "LOOP_REPEAT");
+                    name == "LOOP_REPEAT" || name == "INSECURE");
     if (!numeric) { add_line("Unknown setting: " + name + " (see /help)", 31); return; }
 
-    // SCROLLBACK and LOOP_REPEAT accept 0 (unlimited / guard off).
-    long min_val = (name == "SCROLLBACK" || name == "LOOP_REPEAT") ? 0 : 1;
+    // SCROLLBACK and LOOP_REPEAT accept 0 (unlimited / guard off);
+    // INSECURE accepts 0/1.
+    long min_val = (name == "SCROLLBACK" || name == "LOOP_REPEAT" || name == "INSECURE") ? 0 : 1;
     long n;
     if (!parse_set_long(value, n) || n < min_val) {
         add_line("Invalid value for " + name + ": '" + value + "' (expected a number >= " +
@@ -2065,11 +2117,12 @@ static void handle_set(const std::string& arg) {
     }
     if (name == "HTTP_TIMEOUT") g_http_timeout = n;
     else if (name == "TOOL_TIMEOUT") g_tool_timeout = n;
-    else if (name == "MAX_TOOL_ROUNDS") g_max_tool_rounds = (int)n;
+    else if (name == "MAX_TOOL_ROUNDS") g_max_tool_rounds = (int)std::min<long>(n, 1000000);
     else if (name == "CONNECT_TIMEOUT") http_set_connect_timeout(n);
     else if (name == "SSE_TIMEOUT") http_set_sse_deadline(n);
     else if (name == "SCROLLBACK") g_scrollback = (size_t)n;
     else if (name == "LOOP_REPEAT") g_loop_repeat = n;
+    else if (name == "INSECURE") http_set_insecure(n != 0);
     std::string suffix = (name == "SCROLLBACK" && n == 0) ? " (unlimited)"
                        : (name == "LOOP_REPEAT" && n < 2) ? " (off)" : "";
     add_line(name + " = " + std::to_string(n) + suffix, 32);
@@ -2243,7 +2296,9 @@ static void handle_save(const std::string& arg) {
         }
         for (size_t i = first; i < codes.size(); i++) {
             fprintf(f, "## %zu. %s\n\n", i - first + 1, roles[i].c_str());
-            fprintf(f, "```%s\n%s```\n\n", langs[i].c_str(), codes[i].c_str());
+            // a block that itself contains ``` needs a longer fence
+            const char* fence = codes[i].find("```") != std::string::npos ? "````" : "```";
+            fprintf(f, "%s%s\n%s%s\n\n", fence, langs[i].c_str(), codes[i].c_str(), fence);
         }
         fclose(f);
         add_line("Saved " + path + " (" + std::to_string(take) + " code block" +
@@ -2445,17 +2500,18 @@ static void run_command(const std::string& cmd) {
         std::string arg = (cmd.size() > 9) ? trim_ws(cmd.substr(9)) : std::string();
         if (!arg.empty()) {
             // be lenient: a bare "host:port" gets the http:// scheme
-            if (arg.compare(0, 7, "http://") != 0) arg = "http://" + arg;
-            while (arg.size() > 7 && arg.back() == '/') arg.pop_back();
+            if (scheme_len(arg) == 0) arg = "http://" + arg;
+            while (arg.size() > 1 && arg.back() == '/') arg.pop_back();
             // same basic rules as the HTTP client: no whitespace/control chars,
             // non-empty host
-            bool bad = arg.size() <= 7;
-            for (size_t i = 7; i < arg.size() && !bad; i++) {
+            size_t sl = scheme_len(arg);
+            bool bad = sl == 0 || arg.size() <= sl;
+            for (size_t i = sl; i < arg.size() && !bad; i++) {
                 unsigned char c = (unsigned char)arg[i];
                 if (c <= 0x20 || c == 0x7F) bad = true;
             }
             if (bad) {
-                add_line("Invalid URL: " + arg + " (only http:// is supported)", 31);
+                add_line("Invalid URL: " + arg + " (only http:// and https:// are supported)", 31);
                 return;
             }
             set_url(arg);
@@ -2542,8 +2598,7 @@ static void submit() {
             std::string prompt = (line.compare(0, 5, "/run ") == 0)
                 ? trim_ws(line.substr(5)) : line;
             if (prompt.empty()) continue;
-            if (g_history.empty() || g_history.back() != "/run " + prompt)
-                g_history.push_back("/run " + prompt);
+            push_history("/run " + prompt);
             run_command("/run " + prompt);
         }
         g_input.clear();
@@ -2558,8 +2613,7 @@ static void submit() {
         // Commands join the input history too, so ↑/↓ cycles through them.
         // Exception: /set API_KEY=... stays out of the history so the up-arrow
         // cannot reveal the key on screen.
-        if (!sets_api_key(text) && (g_history.empty() || g_history.back() != text))
-            g_history.push_back(text);
+        if (!sets_api_key(text)) push_history(text);
         g_input.clear();
         g_input_pos = 0;
         g_hist_idx = -1;
@@ -2585,13 +2639,42 @@ static void submit() {
     g_input.clear();
     g_input_pos = 0;
     g_hist_idx = -1;
-    if (g_history.empty() || g_history.back() != text) g_history.push_back(text);
+    push_history(text);
     add_line("You: " + text, 36, true);
     mj::Value msg = mj::mkObj();
     msg["role"] = mj::mkStr("user");
     msg["content"] = mj::mkStr(text);
     {
         std::lock_guard<std::mutex> l(g_msg_mtx);
+        // Resend after an interrupted/failed turn replaces that turn instead
+        // of appending: otherwise the same user message sits in the history
+        // twice (and the model counts it as "the user repeating themselves").
+        // Condition: the last turn starts with a user message of identical
+        // content and ends with an assistant marker ("[Generation interrupted:")
+        // or the turn produced nothing at all.
+        for (size_t k = g_messages.size(); k-- > 0;) {
+            const mj::Value* r = g_messages[k].find("role");
+            if (!r || !r->is_string() || r->str != "user") continue;
+            const mj::Value* c = g_messages[k].find("content");
+            if (!c || !c->is_string() || c->str != text) break;
+            // k is the last user message with this content; check the tail
+            bool interrupted_tail = false;
+            for (size_t j = k + 1; j < g_messages.size(); j++) {
+                const mj::Value* rj = g_messages[j].find("role");
+                std::string rj_s = (rj && rj->is_string()) ? rj->str : "";
+                if (rj_s == "user") break;
+                if (rj_s == "assistant" && j + 1 == g_messages.size()) {
+                    const mj::Value* cj = g_messages[j].find("content");
+                    interrupted_tail = cj && cj->is_string() &&
+                        cj->str.rfind("[Generation interrupted:", 0) == 0;
+                }
+            }
+            bool nothing_after = (k + 1 == g_messages.size());
+            if (interrupted_tail || nothing_after) {
+                g_messages.erase(g_messages.begin() + (long)k, g_messages.end());
+            }
+            break;
+        }
         g_messages.push_back(msg);
     }
 
@@ -2826,31 +2909,29 @@ static void handle_keys(const std::string& incoming) {
 
 static void apply_event(const Event& e) {
     if (e.kind == "delta") {
-        // new content line: only if no content line is being streamed right now
+        // start a new content line unless one is being streamed right now
         // (otherwise interleaved reasoning/content would end up on the same line)
-        if (g_cur_line == std::string::npos || g_cur_line >= g_lines.size() ||
-            g_cur_line != g_lines.size() - 1) {
-            if (g_cur_reason_line != std::string::npos && g_cur_reason_line < g_lines.size() &&
-                g_cur_reason_line == g_lines.size() - 1 && !g_lines[g_cur_reason_line].text.empty()) {
+        if (g_cur_line == std::string::npos || g_cur_line != g_lines.size() - 1) {
+            if (g_cur_reason_line != std::string::npos && g_cur_reason_line == g_lines.size() - 1 &&
+                !g_lines[g_cur_reason_line].text.empty()) {
                 g_lines.push_back({"", 37, false}); // blank line between reasoning and answer
-                }
-                g_lines.push_back({"", 37, false});
-            g_cur_line = g_lines.size() - 1;
             }
-            g_lines[g_cur_line].text += e.text;
+            g_lines.push_back({"", 37, false});
+            g_cur_line = g_lines.size() - 1;
+        }
+        g_lines[g_cur_line].text += e.text;
         return;
     }
     if (e.kind == "reasoning") {
         // new reasoning block if the last reasoning line is no longer the last line
         // (e.g. content started in between)
-        if (g_cur_reason_line == std::string::npos || g_cur_reason_line >= g_lines.size() ||
-            g_cur_reason_line != g_lines.size() - 1) {
+        if (g_cur_reason_line == std::string::npos || g_cur_reason_line != g_lines.size() - 1) {
             g_lines.push_back({"… reasoning …", 90, false});
-        g_lines.push_back({"", 90, false});
-        g_cur_reason_line = g_lines.size() - 1;
-            }
-            g_lines[g_cur_reason_line].text += e.text;
-            return;
+            g_lines.push_back({"", 90, false});
+            g_cur_reason_line = g_lines.size() - 1;
+        }
+        g_lines[g_cur_reason_line].text += e.text;
+        return;
     }
     if (e.kind == "line") {
         add_line(e.text, e.fg, e.bold);
@@ -2926,11 +3007,11 @@ static void print_usage() {
         "  ./llama-tui [Options] [URL]\n"
         "\n"
         "Options:\n"
-        "  URL                   llama.cpp server, default: http://127.0.0.1:8080\n"
+        "  URL                   llama.cpp server (http:// or https://), default: http://127.0.0.1:8080\n"
         "  -h, --help            this help\n"
         "\n"
         "Environment:\n"
-        "  LLAMA_TUI_URL=             llama.cpp server, default: http://127.0.0.1:8080\n"
+        "  LLAMA_TUI_URL=             llama.cpp server (http:// or https://), default: http://127.0.0.1:8080\n"
         "                             Option overrides this!\n"
         "  LLAMA_TUI_API_KEY=         API-Key if needed\n"
         "  LLAMA_TUI_HTTP_TIMEOUT=    info fetch timeout in s (default 10)\n"
@@ -2941,6 +3022,10 @@ static void print_usage() {
         "  LLAMA_TUI_SCROLLBACK=      max chat lines kept (default 50000, 0=unlimited)\n"
         "  LLAMA_TUI_LOOP_REPEAT=     reasoning repetition threshold: the same sentence\n"
         "                             this often cuts the thinking off (default 4, 0=off)\n"
+        "  LLAMA_TUI_LOOP_NUDGE=      message sent to the model when the loop guard cuts\n"
+        "                             off looping reasoning (default: see kDefaultLoopNudge)\n"
+        "  LLAMA_TUI_CA_BUNDLE=       PEM CA bundle (or a single cert) for TLS verification\n"
+        "  LLAMA_TUI_INSECURE=        1 = skip TLS verification (self-signed servers)\n"
         "  LLAMA_TUI_CONTEXT_FILE=    load this file as project context instead of\n"
         "                             CLAUDE.md + AGENTS.md (/dev/null disables it)\n"
         "\n"
@@ -2981,9 +3066,10 @@ int main(int argc, char** argv) {
     //   LLAMA_TUI_SSE_TIMEOUT=       overall chat stream deadline (1800 s)
     //   LLAMA_TUI_SCROLLBACK=        max chat lines kept (50000; 0 = unlimited)
     //   LLAMA_TUI_LOOP_REPEAT=       thinking-loop repetition threshold (4; 0 = off)
+    //   LLAMA_TUI_LOOP_NUDGE=        message sent to the model when the loop guard trips
     g_http_timeout = env_long("LLAMA_TUI_HTTP_TIMEOUT", 10);
     g_tool_timeout = env_long("LLAMA_TUI_TOOL_TIMEOUT", 120);
-    g_max_tool_rounds = (int)env_long("LLAMA_TUI_MAX_TOOL_ROUNDS", 300);
+    g_max_tool_rounds = (int)std::min<long>(env_long("LLAMA_TUI_MAX_TOOL_ROUNDS", 300), 1000000);
     http_set_connect_timeout(env_long("LLAMA_TUI_CONNECT_TIMEOUT", 30));
     http_set_sse_deadline(env_long("LLAMA_TUI_SSE_TIMEOUT", 1800));
     if (const char* sb = std::getenv("LLAMA_TUI_SCROLLBACK")) {
@@ -2995,6 +3081,16 @@ int main(int argc, char** argv) {
         char* end = nullptr;
         long n = std::strtol(lr, &end, 10);
         if (end != lr && *end == '\0' && n >= 0) g_loop_repeat = n; // 0 = off
+    }
+    if (const char* ln = std::getenv("LLAMA_TUI_LOOP_NUDGE")) {
+        std::lock_guard<std::mutex> l(g_nudge_mtx);
+        g_loop_nudge = ln;
+    }
+    if (const char* ca = std::getenv("LLAMA_TUI_CA_BUNDLE")) http_set_ca_bundle(ca);
+    if (const char* ins = std::getenv("LLAMA_TUI_INSECURE")) {
+        std::string v = ins;
+        for (auto& c : v) c = (char)std::tolower((unsigned char)c);
+        http_set_insecure(v == "1" || v == "true" || v == "yes" || v == "on");
     }
     if (const char* k = std::getenv("LLAMA_TUI_API_KEY")) g_api_key = k;
 
@@ -3020,8 +3116,8 @@ int main(int argc, char** argv) {
     }
     // remove trailing slash
     while (g_url.size() > 1 && g_url.back() == '/') g_url.pop_back();
-    if (g_url.compare(0, 7, "http://") != 0) {
-        fprintf(stderr, "Invalid URL: %s (only http:// is supported)\n", g_url.c_str());
+    if (scheme_len(g_url) == 0) {
+        fprintf(stderr, "Invalid URL: %s (only http:// and https:// are supported)\n", g_url.c_str());
         return 1;
     }
     if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {

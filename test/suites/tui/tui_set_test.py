@@ -42,6 +42,12 @@ def main() -> int:
             tui.pump(0.6)
             tui.send_line("/set MAX_TOOL_ROUNDS")            # -> usage (no '=')
             tui.pump(0.6)
+            tui.send_line("/set LOOP_NUDGE=stop thinking")   # -> string setting
+            tui.pump(0.4)
+            tui.send_line("/set INSECURE=1")                 # -> TLS toggle
+            tui.pump(0.4)
+            tui.send_line("/set CA_BUNDLE=/tmp/ca.pem")      # -> TLS CA path
+            tui.pump(0.4)
 
         clean = tui.screen_text()
         checks.expect_in("confirmation shown", "MAX_TOOL_ROUNDS = 123", clean)
@@ -53,6 +59,9 @@ def main() -> int:
         checks.expect_in("unknown setting rejected", "Unknown setting: FOO", clean)
         checks.expect_in("invalid value rejected", "Invalid value for MAX_TOOL_ROUNDS", clean)
         checks.expect_in("usage without '=' shown", "Usage: /set NAME=value", clean)
+        checks.expect_in("LOOP_NUDGE set", "LOOP_NUDGE = stop thinking", clean)
+        checks.expect_in("INSECURE set", "INSECURE = 1", clean)
+        checks.expect_in("CA_BUNDLE set", "CA_BUNDLE = /tmp/ca.pem", clean)
 
     # --------------------------------------- phase 2: the value takes effect
     with Server("toolloop_server.py") as url:

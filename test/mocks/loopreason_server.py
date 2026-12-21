@@ -2,7 +2,7 @@
 """Mock of a model stuck in a thinking loop: the first request streams
 reasoning that cycles through a fixed set of sentences and never reaches the
 answer. A working loop guard must cut the stream off and send the nudge
-"Genug nachgedacht, jetzt wird gearbeitet." - this mock then answers the
+"Enough thinking - get to work." - this mock then answers the
 follow-up request directly (and complains if the nudge is missing)."""
 import json
 import sys
@@ -80,7 +80,7 @@ class Handler(BaseHTTPRequestHandler):
                 # The nudge must be the last message of the follow-up request.
                 msgs = req.get("messages", [])
                 last = msgs[-1].get("content", "") if msgs else ""
-                answer = "direct answer after nudge" if "genug nachgedacht" in last.lower() \
+                answer = "direct answer after nudge" if "enough thinking" in last.lower() \
                     else "NUDGE-MISSING"
             sse({"choices": [{"index": 0, "delta": {"content": answer + " "},
                               "finish_reason": None}]})
