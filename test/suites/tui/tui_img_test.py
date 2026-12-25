@@ -23,6 +23,13 @@ from framework import Checks, Server, TuiApp
 
 COLS, ROWS = 100, 30
 
+# real photos from test/data, copied into the test CWD:
+#   slash.jpeg  415x739 JPEG  -> sent as-is (image/jpeg)
+#   linus.webp  2240x1419 WebP -> transcoded to png, resized by ImageMagick
+#                                 to 2000x1267 ('>2000px' rule)
+DATA = os.path.abspath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "data"))
+
 # a 1x1 red pixel png and a fake jpeg
 PNG = bytes.fromhex(
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4"
@@ -43,6 +50,9 @@ def main() -> int:
     os.makedirs(os.path.join(tmp, "sub"))
     with open(os.path.join(tmp, "sub", "deep.png"), "wb") as f:
         f.write(PNG)
+    # the two real images from test/data
+    shutil.copy(os.path.join(DATA, "slash.jpeg"), os.path.join(tmp, "slash.jpeg"))
+    shutil.copy(os.path.join(DATA, "linus.webp"), os.path.join(tmp, "linus.webp"))
 
     with Server("img_server.py") as url:
         with TuiApp("llama-tui-dynamic", url=url, cols=COLS, rows=ROWS, cwd=tmp) as tui:
@@ -87,6 +97,17 @@ def main() -> int:
             tui.pump(0.6)
             checks.expect_in("/img clear drops pending images",
                              "Pending images dropped", tui.text)
+
+            # --- a real jpeg (415x739, under the caps): rides along as-is
+            tui.send_line("/img slash.jpeg")
+            tui.pump(0.6)
+            checks.expect_in("real jpeg attaches", "Attached slash.jpeg", tui.text)
+            tui.send_line("look at the jpeg")
+            tui.pump(1.5)
+            checks.expect_in("real jpeg sent unconverted",
+                             "saw image/jpeg image", tui.text)
+            tui.send_line("/img clear")
+            tui.pump(0.4)
 
             # --- the LLM side: read_image tool call, answered client-side
             tui.send_line("what is this file")
@@ -146,9 +167,20 @@ def main() -> int:
             tui.pump(0.4)
 
             # --- webp: llama-server's stb_image cannot decode it; the client
-            # converts to png (ImageMagick/dwebp/ffmpeg) before sending
+            # converts to png (ImageMagick/dwebp/ffmpeg) before sending.
+            # The real linus.webp (2240x1419) is resized by the converter's
+            # '2000x2000>' rule to 2000x1267 on the way.
             conv = shutil.which("convert") or shutil.which("magick")
             if conv:
+                tui.send_line("/img clear")
+                tui.send_line("/img linus.webp")
+                tui.pump(1.5)
+                checks.expect_in("real webp attaches", "Attached linus.webp", tui.text)
+                tui.send_line("look at the webp")
+                tui.pump(2.0)
+                checks.expect_in("real webp converted to png for the server",
+                                 "saw image/png(2000x1267) image", tui.text)
+
                 subprocess.run([conv, "-size", "4x4", "xc:red",
                                 os.path.join(tmp, "c.webp")],
                                check=True, capture_output=True)
@@ -177,7 +209,8 @@ def main() -> int:
                 os.unlink(os.path.join(tmp, "big.webp"))
 
     # cleanup
-    for name in ("a.png", "b.jpg", "notes.txt", os.path.join("sub", "deep.png")):
+    for name in ("a.png", "b.jpg", "notes.txt", "slash.jpeg", "linus.webp",
+                 os.path.join("sub", "deep.png")):
         try:
             os.unlink(os.path.join(tmp, name))
         except OSError:

@@ -85,6 +85,17 @@ static std::atomic<bool> g_connecting{false};
 static std::mutex g_msg_mtx;
 static std::vector<mj::Value> g_messages;
 
+// Compaction mode (LLAMA_TUI_COMPACT / /set COMPACT): 0 = simple (old
+// messages are dropped), 1 = LLM-summarized (the dropped messages are
+// summarized first and the summary is kept as a system message).
+static std::atomic<int> g_compact_mode{0};
+
+// Headless / pipe mode (-p PROMPT or piped stdin): no raw terminal, no
+// alternate screen. Assistant deltas stream to stdout, tool progress and
+// status go to stderr.
+static bool g_headless = false;
+static bool g_headless_failed = false; // set when the headless turn failed
+
 // Prompt queue for /run: each queued prompt runs as its own chat turn with a
 // fresh context (the history is reset before the turn). CTRL+C and /clear
 // kill the whole queue.
@@ -1860,12 +1871,130 @@ static size_t trim_messages(std::vector<mj::Value>& msgs, int prompt_n, bool for
     return removed;
 }
 
+// Character length of one message (content + reasoning + tool calls) - the
+// same measure trim_messages uses for its budget.
+static size_t msg_chars(const mj::Value& m) {
+    size_t len = 0;
+    if (const mj::Value* c = m.find("content")) {
+        if (c->is_string()) len += c->str.size();
+        else if (c->is_array()) {
+            for (const mj::Value& p : c->arr) {
+                if (const mj::Value* t = p.find("text")) {
+                    if (t->is_string()) len += t->str.size();
+                }
+            }
+        }
+    }
+    if (const mj::Value* rc = m.find("reasoning_content")) {
+        if (rc->is_string()) len += rc->str.size();
+    }
+    if (const mj::Value* tc = m.find("tool_calls")) {
+        if (tc->is_array()) len += mj::dump(*tc).size();
+    }
+    return len;
+}
+
+// Ask the model to summarize a chunk of conversation (non-streaming POST).
+// Used by the LLM-summarized compaction (COMPACT=1); returns "" on any
+// failure, in which case compaction falls back to plain trimming.
+static std::string llm_summarize(const std::vector<mj::Value>& dropped,
+                                 const std::string& focus) {
+    std::string model;
+    {
+        std::lock_guard<std::mutex> l(g_state_mtx);
+        model = g_model;
+    }
+    std::string instr = "Summarize the conversation so far for an assistant that "
+        "will continue it. Keep: the user's goals, decisions made and why, "
+        "files changed and how, open tasks. Be concrete and compact.";
+    if (!focus.empty()) instr += "\nFocus on: " + focus;
+
+    mj::Value req = mj::mkObj();
+    req["model"] = mj::mkStr(model);
+    mj::Value marr = mj::mkArr();
+    mj::Value sys = mj::mkObj();
+    sys["role"] = mj::mkStr("system");
+    sys["content"] = mj::mkStr(instr);
+    marr.push(sys);
+    // cap the input: keep the tail of the dropped part that fits ~24k chars
+    size_t start = dropped.size(), chars = 0;
+    for (size_t i = dropped.size(); i-- > 0;) {
+        size_t len = msg_chars(dropped[i]);
+        if (chars + len > 24000 && i < dropped.size() - 1) break;
+        chars += len;
+        start = i;
+    }
+    for (size_t i = start; i < dropped.size(); i++) marr.push(dropped[i]);
+    req["messages"] = marr;
+    req["stream"] = mj::mkBool(false);
+
+    HttpResult r = http_request(get_url() + "/v1/chat/completions", "POST",
+                                mj::dump(req), auth_headers(), g_tool_timeout,
+                                is_aborted, kHttpJsonBodyCap);
+    if (!r.ok()) return "";
+    try {
+        mj::Value v = mj::parse(r.body);
+        const mj::Value* ch = v.find("choices");
+        if (!ch || !ch->is_array() || ch->arr.empty()) return "";
+        const mj::Value* m = ch->arr[0].find("message");
+        if (!m) return "";
+        if (const mj::Value* c = m->find("content")) {
+            if (c->is_string()) return c->str;
+        }
+    } catch (...) {}
+    return "";
+}
+
+// Compact the history in place: drop old messages with the same budget and
+// cut rules as trim_messages - and, in LLM mode (COMPACT=1), replace the
+// dropped part with a model-generated summary kept as a system message.
+// `focus` (from /compact [focus]) steers the summary; `force` compacts even
+// below the 80% threshold. prompt_n is only used when !force. Returns how
+// many messages were dropped; `summarized` reports whether a summary was
+// added. Blocks on the network in LLM mode - call from the aux thread or
+// the chat worker, never from the UI loop.
+static size_t compact_messages(std::vector<mj::Value>& msgs, int prompt_n,
+                               const std::string& focus, bool force,
+                               bool& summarized) {
+    summarized = false;
+    if (msgs.size() < 4) return 0; // nothing sensible to trim
+    std::vector<mj::Value> probe = msgs;
+    size_t removed = trim_messages(probe, prompt_n, force);
+    if (removed == 0) return 0;
+    std::vector<mj::Value> dropped(msgs.begin(),
+                                   msgs.end() - (long)probe.size());
+    std::string summary;
+    if (g_compact_mode.load() == 1) {
+        summary = llm_summarize(dropped, focus);
+        summarized = !summary.empty();
+    }
+    std::vector<mj::Value> out;
+    if (!msgs.empty()) {
+        const mj::Value* r = msgs[0].find("role");
+        if (r && r->is_string() && r->str == "system") out.push_back(msgs[0]);
+    }
+    if (summarized) {
+        mj::Value sm = mj::mkObj();
+        sm["role"] = mj::mkStr("system");
+        sm["content"] = mj::mkStr("[Summary of the compacted conversation]\n" + summary);
+        out.push_back(sm);
+    }
+    out.insert(out.end(), probe.begin(), probe.end());
+    msgs = std::move(out);
+    return removed;
+}
+
 static void trim_history_if_needed(int prompt_n) {
     std::lock_guard<std::mutex> l(g_msg_mtx);
-    size_t removed = trim_messages(g_messages, prompt_n, false);
+    bool summarized = false;
+    size_t removed = compact_messages(g_messages, prompt_n, std::string(),
+                                      false, summarized);
     if (removed > 0) {
-        push_event({"info", "Context limit reached - dropped " + std::to_string(removed) +
-            " older messages (" + std::to_string(g_messages.size()) + " kept)."});
+        push_event({"info", std::string(summarized
+            ? "Context limit reached - summarized and dropped "
+            : "Context limit reached - dropped ") +
+            std::to_string(removed) + " older messages (" +
+            std::to_string(g_messages.size()) + " kept)."});
     }
 }
 
@@ -2444,7 +2573,9 @@ static const HelpEntry kHelpCommands[] = {
     {"/run",      "queue a prompt: /run <prompt> (each runs in a fresh chat); a multi-line paste queues one prompt per line"},
     {"/queue",    "list queued prompts; /queue rm <n> removes one"},
     {"/img",      "attach an image to the next message: /img [filter] (selector), /img <path>, /img clear"},
-    {"/save",     "save the chat to chats/<date>/ (/save X: last X messages, /save X code: last X code blocks)"},
+    {"/save",     "save the chat to chats/<date>/ as .md + resumable .json state (/save X: last X messages, /save X code: last X code blocks)"},
+    {"/compact",  "compact the history now (/compact <focus>: with COMPACT=1 the summary focuses on <focus>)"},
+    {"/load",     "resume a session: /load <path to a chat .json or .md export> (also: --load at startup)"},
     {"/clear",    "delete chat history, queue and screen"},
     {"/quit",     "exit the app"},
     {"//text",    "send a message that starts with a slash (\"/text\")"},
@@ -2499,6 +2630,8 @@ static void show_settings() {
              (g_scrollback.load() == 0 ? " (unlimited)" : " lines"), 36);
     add_line("  LOOP_REPEAT     = " + std::to_string(g_loop_repeat.load()) +
              (g_loop_repeat.load() < 2 ? " (off)" : ""), 36);
+    add_line(std::string("  COMPACT         = ") +
+             (g_compact_mode.load() == 1 ? "llm summary" : "simple"), 36);
     add_line("  LOOP_NUDGE       = " + get_loop_nudge(), 36);
     std::string ca = http_ca_bundle();
     add_line("  CA_BUNDLE       = " + (ca.empty() ? std::string("(auto)") : ca), 36);
@@ -2562,12 +2695,13 @@ static void handle_set(const std::string& arg) {
 
     bool numeric = (name == "HTTP_TIMEOUT" || name == "TOOL_TIMEOUT" || name == "MAX_TOOL_ROUNDS" ||
                     name == "CONNECT_TIMEOUT" || name == "SSE_TIMEOUT" || name == "SCROLLBACK" ||
-                    name == "LOOP_REPEAT" || name == "INSECURE");
+                    name == "LOOP_REPEAT" || name == "INSECURE" || name == "COMPACT");
     if (!numeric) { add_line("Unknown setting: " + name + " (see /help)", 31); return; }
 
     // SCROLLBACK and LOOP_REPEAT accept 0 (unlimited / guard off);
-    // INSECURE accepts 0/1.
-    long min_val = (name == "SCROLLBACK" || name == "LOOP_REPEAT" || name == "INSECURE") ? 0 : 1;
+    // INSECURE and COMPACT accept 0/1.
+    long min_val = (name == "SCROLLBACK" || name == "LOOP_REPEAT" ||
+                    name == "INSECURE" || name == "COMPACT") ? 0 : 1;
     long n;
     if (!parse_set_long(value, n) || n < min_val) {
         add_line("Invalid value for " + name + ": '" + value + "' (expected a number >= " +
@@ -2582,12 +2716,17 @@ static void handle_set(const std::string& arg) {
     else if (name == "SCROLLBACK") g_scrollback = (size_t)n;
     else if (name == "LOOP_REPEAT") g_loop_repeat = n;
     else if (name == "INSECURE") http_set_insecure(n != 0);
+    else if (name == "COMPACT") g_compact_mode = (n != 0) ? 1 : 0;
     std::string suffix = (name == "SCROLLBACK" && n == 0) ? " (unlimited)"
-                       : (name == "LOOP_REPEAT" && n < 2) ? " (off)" : "";
+                       : (name == "LOOP_REPEAT" && n < 2) ? " (off)"
+                       : (name == "COMPACT" && n != 0) ? " (llm summary)" : "";
     add_line(name + " = " + std::to_string(n) + suffix, 32);
 }
 
 // ---------------------------------------------------------------- save
+
+static bool save_session_json(const std::string& path,
+                              const std::vector<mj::Value>& conv);
 
 // /save exports the chat to chats/<date>/ in the working directory:
 //   /save          the whole conversation
@@ -2782,8 +2921,170 @@ static void handle_save(const std::string& arg) {
         fprintf(f, "%s\n", message_to_md(conv[i]).c_str());
     }
     fclose(f);
+    // Companion JSON state file (same base name, .json): the exact message
+    // array, so `llama-tui --load <file>` / `/load <file>` can resume the
+    // session without parsing the markdown back in.
+    std::string json_path = path.substr(0, path.size() - 3) + ".json";
+    bool have_json = save_session_json(json_path,
+        std::vector<mj::Value>(conv.begin() + (long)start, conv.end()));
     add_line("Saved " + path + " (" + std::to_string(conv.size() - start) +
              " message" + (conv.size() - start == 1 ? "" : "s") + ")", 32);
+    if (have_json) {
+        add_line("State: " + json_path + " (resume with /load or --load)", 90);
+    }
+}
+
+// ---------------------------------------------------------------- load
+
+// Write the conversation as a JSON state file: {"version":1,"messages":[...]}.
+static bool save_session_json(const std::string& path,
+                              const std::vector<mj::Value>& conv) {
+    mj::Value root = mj::mkObj();
+    root["version"] = mj::mkNum(1);
+    mj::Value marr = mj::mkArr();
+    for (const mj::Value& m : conv) marr.push(m);
+    root["messages"] = marr;
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) return false;
+    std::string s = mj::dump(root);
+    fwrite(s.data(), 1, s.size(), f);
+    fclose(f);
+    return true;
+}
+
+// Re-import a markdown chat export (the lossy companion path: no reasoning,
+// tool-call ids are regenerated as call_md_N unless a (tool_call_id: ...) line
+// says otherwise). Sections are "## <role>" headers; "**tool call:** name args"
+// lines become tool_calls on the assistant message.
+static std::vector<mj::Value> parse_chat_md(const std::string& text) {
+    std::vector<mj::Value> out;
+    std::string cur_role, cur_content, cur_id;
+    mj::Value cur_calls = mj::mkArr();
+    std::deque<std::string> pending_ids; // ids of the last assistant's calls
+    bool has_content = false;
+    size_t seq = 0;
+
+    auto flush = [&]() {
+        if (cur_role.empty()) return;
+        mj::Value m = mj::mkObj();
+        m["role"] = mj::mkStr(cur_role);
+        if (has_content) m["content"] = mj::mkStr(trim_ws(cur_content));
+        if (!cur_calls.arr.empty()) m["tool_calls"] = cur_calls;
+        if (cur_role == "tool") {
+            std::string id = cur_id;
+            if (id.empty() && !pending_ids.empty()) {
+                id = pending_ids.front();
+                pending_ids.pop_front();
+            }
+            if (id.empty()) id = "call_md_orphan";
+            m["tool_call_id"] = mj::mkStr(id);
+        }
+        out.push_back(m);
+        cur_content.clear();
+        has_content = false;
+        cur_calls = mj::mkArr();
+        cur_id.clear();
+    };
+
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t nl = text.find('\n', pos);
+        std::string line = (nl == std::string::npos) ? text.substr(pos)
+                                                     : text.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.compare(0, 3, "## ") == 0) {
+            flush();
+            cur_role = trim_ws(line.substr(3));
+        } else if (!cur_role.empty()) {
+            if (line.compare(0, 15, "**tool call:** ") == 0) {
+                std::string rest = trim_ws(line.substr(15));
+                size_t sp = rest.find(' ');
+                std::string name = (sp == std::string::npos) ? rest
+                                       : rest.substr(0, sp);
+                std::string args = (sp == std::string::npos) ? "{}"
+                                       : rest.substr(sp + 1);
+                if (args.empty()) args = "{}";
+                std::string id = "call_md_" + std::to_string(seq++);
+                mj::Value e = mj::mkObj();
+                e["id"] = mj::mkStr(id);
+                e["type"] = mj::mkStr("function");
+                mj::Value fn = mj::mkObj();
+                fn["name"] = mj::mkStr(name);
+                fn["arguments"] = mj::mkStr(args);
+                e["function"] = fn;
+                cur_calls.push(e);
+                pending_ids.push_back(id);
+            } else if (line.compare(0, 15, "(tool_call_id: ") == 0) {
+                size_t end = line.rfind(')');
+                if (end != std::string::npos) cur_id = trim_ws(line.substr(15, end - 15));
+            } else {
+                if (has_content) cur_content += "\n";
+                cur_content += line;
+                has_content = true;
+            }
+        }
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+    flush();
+    return out;
+}
+
+// Load a session from a JSON state file (written by /save; a bare message
+// array works too) or from a markdown chat export. Returns false with `err`
+// set when the file cannot be read or understood.
+static bool load_session_file(const std::string& path,
+                              std::vector<mj::Value>& out, std::string& err) {
+    std::string text;
+    if (!read_text_file(path, text)) {
+        err = "cannot read " + path;
+        return false;
+    }
+    std::string head = trim_ws(text);
+    if (!head.empty() && (head[0] == '{' || head[0] == '[')) {
+        try {
+            mj::Value v = mj::parse(text);
+            const mj::Value* marr = v.is_array() ? &v : v.find("messages");
+            if (!marr || !marr->is_array()) {
+                err = "no messages array in " + path;
+                return false;
+            }
+            for (const mj::Value& m : marr->arr) {
+                if (m.is_object()) out.push_back(m);
+            }
+            if (out.empty()) {
+                err = "no messages in " + path;
+                return false;
+            }
+            return true;
+        } catch (const std::exception& ex) {
+            err = std::string("invalid JSON: ") + ex.what();
+            return false;
+        }
+    }
+    out = parse_chat_md(text);
+    if (out.empty()) {
+        err = "no messages found in " + path + " (expected a chat export or .json state file)";
+        return false;
+    }
+    return true;
+}
+
+// Replace the chat history with a loaded session (a leading system message
+// of the current project context is kept unless the session has its own).
+static bool do_load_session(const std::string& path, std::string& err) {
+    std::vector<mj::Value> loaded;
+    if (!load_session_file(path, loaded, err)) return false;
+    std::lock_guard<std::mutex> l(g_msg_mtx);
+    bool has_sys = false;
+    if (!loaded.empty()) {
+        const mj::Value* r = loaded[0].find("role");
+        has_sys = r && r->is_string() && r->str == "system";
+    }
+    g_messages.clear();
+    if (!has_sys && !g_context_text.empty()) g_messages.push_back(make_system(g_context_text));
+    g_messages.insert(g_messages.end(), loaded.begin(), loaded.end());
+    return true;
 }
 
 static void run_aux_command(std::function<void()> job) {
@@ -2833,6 +3134,54 @@ static void run_command(const std::string& cmd) {
     }
     if (cmd == "/save" || cmd.compare(0, 6, "/save ") == 0) {
         handle_save((cmd.size() > 6) ? cmd.substr(6) : std::string());
+        return;
+    }
+    if (cmd == "/compact" || cmd.compare(0, 9, "/compact ") == 0) {
+        // Manual compaction. COMPACT=1 summarizes the dropped messages with
+        // the model first (the optional argument steers the summary); the LLM
+        // call blocks, so it runs as an aux job.
+        std::string focus = (cmd.size() > 9) ? trim_ws(cmd.substr(9)) : std::string();
+        if (g_busy.load()) {
+            add_line("Busy - please wait for the current response.", 33);
+            return;
+        }
+        run_aux_command([focus] {
+            bool summarized = false;
+            size_t removed;
+            {
+                std::lock_guard<std::mutex> l(g_msg_mtx);
+                removed = compact_messages(g_messages, 0, focus, true, summarized);
+            }
+            if (removed == 0) {
+                push_event({"info", "Nothing to compact - the history is too short."});
+                return;
+            }
+            push_event({"info", std::string(summarized
+                ? "Compacted: summarized and dropped "
+                : "Compacted: dropped ") +
+                std::to_string(removed) + " older messages (" +
+                std::to_string(g_messages.size()) + " kept)."});
+        });
+        return;
+    }
+    if (cmd == "/load" || cmd.compare(0, 6, "/load ") == 0) {
+        std::string path = (cmd.size() > 6) ? trim_ws(cmd.substr(6)) : std::string();
+        if (path.empty()) {
+            add_line("Usage: /load <path> (a chat .json state file or a chat export .md)", 31);
+            return;
+        }
+        if (g_busy.load()) {
+            add_line("Busy - please wait for the current response.", 33);
+            return;
+        }
+        std::string err;
+        if (!do_load_session(path, err)) {
+            add_line("/load: " + err, 31);
+            return;
+        }
+        std::lock_guard<std::mutex> l(g_msg_mtx);
+        add_line("Loaded " + std::to_string(g_messages.size()) + " messages from " +
+                 path + " - continue away.", 32);
         return;
     }
     if (cmd == "/run" || cmd.compare(0, 5, "/run ") == 0) {
@@ -3522,6 +3871,15 @@ static void print_usage() {
         "Options:\n"
         "  URL                   llama.cpp server (http:// or https://), default: http://127.0.0.1:8080\n"
         "  -h, --help            this help\n"
+        "  -p PROMPT             headless mode: run one agentic turn with PROMPT and\n"
+        "                        exit; piped stdin is added as context, the assistant\n"
+        "                        response streams to stdout (tool progress to stderr)\n"
+        "  --load PATH           resume a session: load a /save state file (.json) or\n"
+        "                        a markdown chat export before the first turn\n"
+        "\n"
+        "Example (agent loop as a shell primitive):\n"
+        "\n"
+        "  git diff | llama-tui -p \"Review this diff and fix any bugs using edit_file\"\n"
         "\n"
         "Environment:\n"
         "  LLAMA_TUI_URL=             llama.cpp server (http:// or https://), default: http://127.0.0.1:8080\n"
@@ -3541,6 +3899,8 @@ static void print_usage() {
         "  LLAMA_TUI_INSECURE=        1 = skip TLS verification (self-signed servers)\n"
         "  LLAMA_TUI_CONTEXT_FILE=    load this file as project context instead of\n"
         "                             CLAUDE.md + AGENTS.md (/dev/null disables it)\n"
+        "  LLAMA_TUI_COMPACT=         1 = LLM-summarized compaction (the dropped\n"
+        "                             messages are summarized first, default 0 = simple)\n"
         "\n"
         "  All of these can be changed while running with /set NAME=value\n"
         "  (NAME without the LLAMA_TUI_ prefix), e.g. /set MAX_TOOL_ROUNDS=1000\n"
@@ -3565,6 +3925,129 @@ static bool join_or_detach(std::thread& t, std::atomic<bool>& busy, int timeout_
     }
     t.join();
     return true;
+}
+
+// ---------------------------------------------------------------- headless
+
+// Read all of stdin (capped); used for the piped-context part of -p mode.
+static std::string read_stdin_all() {
+    std::string s;
+    char buf[8192];
+    for (;;) {
+        ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        s.append(buf, (size_t)n);
+        if (s.size() > 4u * 1024 * 1024) break; // cap the piped context
+    }
+    return s;
+}
+
+// Ctrl+C in headless mode: cancel the turn (the worker notices g_abort).
+static void on_headless_signal(int) {
+    g_running = 0;
+    g_abort = true;
+}
+
+// Headless / pipe mode (llama-tui -p "..." or piped stdin): connect, run the
+// full agentic tool-calling turn on a worker thread, stream the assistant
+// deltas to stdout (everything else to stderr) and exit. No raw terminal,
+// no alternate screen, no perf thread.
+static int run_headless(const std::string& prompt, const std::string& load_path) {
+    g_headless = true;
+
+    // Session resume (--load) first, then the project context, then the
+    // prompt (piped stdin rides along as context).
+    if (!load_path.empty()) {
+        std::string err;
+        if (!do_load_session(load_path, err)) {
+            fprintf(stderr, "llama-tui: %s\n", err.c_str());
+            return 1;
+        }
+    }
+    load_context_files();
+
+    std::string stdin_text;
+    if (!isatty(STDIN_FILENO)) stdin_text = read_stdin_all();
+
+    {
+        std::lock_guard<std::mutex> l(g_msg_mtx);
+        bool has_sys = false;
+        if (!g_messages.empty()) {
+            const mj::Value* r = g_messages[0].find("role");
+            has_sys = r && r->is_string() && r->str == "system";
+        }
+        if (!has_sys && !g_context_text.empty()) g_messages.push_back(make_system(g_context_text));
+        std::string user = prompt;
+        if (!stdin_text.empty()) {
+            if (!user.empty()) user += "\n\n";
+            user += "[Piped input]\n" + stdin_text;
+        }
+        mj::Value msg = mj::mkObj();
+        msg["role"] = mj::mkStr("user");
+        msg["content"] = mj::mkStr(user);
+        g_messages.push_back(msg);
+    }
+
+    // Connect synchronously - there is no UI to keep responsive.
+    ServerInfo si;
+    std::string err;
+    if (!fetch_server_info(si, err)) {
+        fprintf(stderr, "llama-tui: connection failed: %s\n", err.c_str());
+        return 1;
+    }
+    {
+        std::lock_guard<std::mutex> l(g_state_mtx);
+        g_model = si.model;
+        g_model_short = si.model_short;
+        g_tools = si.tools;
+        g_n_ctx = si.n_ctx;
+        g_connected = true;
+    }
+
+    // Run the turn on the worker thread; drain its events here so the
+    // response streams to stdout while the tools are still running.
+    g_busy = true;
+    try {
+        g_worker = std::thread(chat_worker, false);
+    } catch (...) {
+        g_busy = false;
+        fprintf(stderr, "llama-tui: could not start worker thread\n");
+        return 1;
+    }
+    for (;;) {
+        Event e;
+        while (pop_event(e)) {
+            if (e.kind == "delta") {
+                fwrite(e.text.data(), 1, e.text.size(), stdout);
+                fflush(stdout);
+            } else if (e.kind == "reasoning") {
+                fprintf(stderr, "%s", e.text.c_str());
+                fflush(stderr);
+            } else if (e.kind == "tool") {
+                fprintf(stderr, "tool: %s\n", e.text.c_str());
+            } else if (e.kind == "toolres") {
+                std::string t = e.text;
+                if (t.size() > 300) t = utf8_truncate(t, 300) + " ...";
+                fprintf(stderr, "  <- %s\n", t.c_str());
+            } else if (e.kind == "error") {
+                g_headless_failed = true;
+                fprintf(stderr, "error: %s\n", e.text.c_str());
+            } else if (e.kind == "status" || e.kind == "info") {
+                fprintf(stderr, "%s\n", e.text.c_str());
+            }
+            // "perf" and "done": ignored
+        }
+        if (!g_busy.load()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    g_worker.join();
+    fputc('\n', stdout);
+    fflush(stdout);
+    return g_headless_failed ? 1 : 0;
 }
 
 int main(int argc, char** argv) {
@@ -3606,8 +4089,11 @@ int main(int argc, char** argv) {
         http_set_insecure(v == "1" || v == "true" || v == "yes" || v == "on");
     }
     if (const char* k = std::getenv("LLAMA_TUI_API_KEY")) g_api_key = k;
+    g_compact_mode = (env_long("LLAMA_TUI_COMPACT", 0) != 0) ? 1 : 0;
 
     bool have_url_arg = false;
+    std::string headless_prompt;   // -p PROMPT
+    std::string load_path;         // --load PATH
     for (int i = 1; i < argc; i++) {
         if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
             print_usage();
@@ -3616,6 +4102,22 @@ int main(int argc, char** argv) {
     }
     if (const char* u = std::getenv("LLAMA_TUI_URL")) g_url = u;
     for (int i = 1; i < argc; i++) {
+        if (std::strcmp(argv[i], "-p") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "-p needs a prompt argument\n");
+                return 2;
+            }
+            headless_prompt = argv[++i];
+            continue;
+        }
+        if (std::strcmp(argv[i], "--load") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "--load needs a path argument\n");
+                return 2;
+            }
+            load_path = argv[++i];
+            continue;
+        }
         if (argv[i][0] == '-' && argv[i][1] != '\0') {
             fprintf(stderr, "Unknown option: %s (see --help)\n", argv[i]);
             return 2;
@@ -3632,6 +4134,17 @@ int main(int argc, char** argv) {
     if (scheme_len(g_url) == 0) {
         fprintf(stderr, "Invalid URL: %s (only http:// and https:// are supported)\n", g_url.c_str());
         return 1;
+    }
+    // Headless mode: -p was given, or stdin is piped. No terminal needed.
+    bool headless = !headless_prompt.empty() || !isatty(STDIN_FILENO);
+    if (headless) {
+        for (int sig : {SIGINT, SIGTERM}) {
+            struct sigaction sa;
+            std::memset(&sa, 0, sizeof(sa));
+            sa.sa_handler = on_headless_signal;
+            sigaction(sig, &sa, nullptr);
+        }
+        return run_headless(headless_prompt, load_path);
     }
     if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
         fprintf(stderr, "llama-tui needs an interactive terminal (stdin and stdout must be a tty).\n");
@@ -3667,6 +4180,18 @@ int main(int argc, char** argv) {
 
     // load project context (CLAUDE.md / AGENTS.md) before the first turn
     load_context_files();
+
+    // --load PATH: resume a saved session (JSON state file or md export)
+    if (!load_path.empty()) {
+        std::string err;
+        if (do_load_session(load_path, err)) {
+            std::lock_guard<std::mutex> l(g_msg_mtx);
+            add_line("Loaded " + std::to_string(g_messages.size()) + " messages from " +
+                     load_path + " - continue away.", 32);
+        } else {
+            add_line("--load: " + err, 31);
+        }
+    }
 
     // connect in the background so the UI is usable (and shows progress) right away
     add_line("Connecting to " + g_url + " ...", 90);
