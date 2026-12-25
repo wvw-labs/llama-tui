@@ -2,8 +2,9 @@
 #
 # Build llama-tui and llama-stats as fully static (musl, static-PIE) binaries.
 # The build stage mirrors what scripts/fetch-deps.sh expects: Alpine with the
-# static libraries installed system-wide, so `make deps` picks them up from
-# /usr/lib and only has to build libpsl and OpenSSL from source.
+# static libraries installed system-wide (openssl-libs-static provides
+# /usr/lib/libssl.a + libcrypto.a, so OpenSSL is not compiled from source);
+# `make deps` picks them up from /usr/lib and only has to build libpsl.
 #
 #   docker build -t llama-tui .
 #   docker run --rm -it --network=host llama-tui http://127.0.0.1:8080
@@ -13,12 +14,13 @@
 
 FROM alpine:3.25 AS build
 
-# build-base: gcc/g++/make/ar; perl: needed for the OpenSSL source build;
+# build-base: gcc/g++/make/ar; perl: fallback for the OpenSSL source build;
 # curl: used by scripts/fetch-deps.sh. The *-static/-dev packages provide the
 # .a files and headers that go into .deps/lib and .deps/x/usr/include.
 RUN apk add --no-cache \
         build-base make perl curl \
         curl-static curl-dev \
+        openssl-libs-static \
         zlib-static zstd-static c-ares-dev \
         libidn2-static libunistring-static libpsl-static \
         nghttp2-static brotli-static
