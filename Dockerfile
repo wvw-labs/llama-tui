@@ -6,8 +6,10 @@
 # /usr/lib and only has to build libpsl and OpenSSL from source.
 #
 #   docker build -t llama-tui .
-#   docker run --rm -it llama-tui                      # chat client
-#   docker run --rm -it llama-tui llama-stats          # dashboard
+#   docker run --rm -it --network=host llama-tui http://127.0.0.1:8080
+#   docker run --rm -it --entrypoint llama-stats llama-tui   # dashboard
+# (the default URL 127.0.0.1:8080 is the container itself - pass the server
+#  URL as argument or LLAMA_TUI_URL, or use --network=host)
 
 FROM alpine:3.25 AS build
 

@@ -180,6 +180,29 @@ static-PIE support, fall back to the classic non-ASLR static ELF:
 make STATIC_FLAGS="-static -no-pie"
 ```
 
+### Build with Docker
+
+No toolchain on the host needed - the `Dockerfile` builds both binaries in an
+Alpine container (same `make deps && make release` pipeline as above) and
+ships them in a minimal runtime image (only `ca-certificates`, since the
+binaries are static):
+
+```sh
+docker build -t llama-tui .
+
+# chat client (the default URL 127.0.0.1:8080 is the container itself,
+# so pass the server URL - or use --network=host and the default)
+docker run --rm -it --network=host llama-tui http://192.168.1.5:8080
+docker run --rm -it -e LLAMA_TUI_URL=http://192.168.1.5:8080 llama-tui
+
+# dashboard (llama-stats is a second binary in the image; override the entrypoint)
+docker run --rm -it --entrypoint llama-stats llama-tui http://192.168.1.5:8080
+```
+
+A prebuilt `.deps/` in the build context is reused by `make deps` (idempotent),
+so repeat builds skip the dependency fetch. `.dockerignore` keeps `.deps/`
+and drops binaries, screenshots and `__pycache__` from the context.
+
 Build hardening is **always on**, on top of whatever flags you pass:
 `-fstack-protector-strong`, `-D_FORTIFY_SOURCE=2` and full RELRO
 (`-Wl,-z,relro,-z,now`).
