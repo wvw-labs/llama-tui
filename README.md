@@ -203,6 +203,11 @@ A prebuilt `.deps/` in the build context is reused by `make deps` (idempotent),
 so repeat builds skip the dependency fetch. `.dockerignore` keeps `.deps/`
 and drops binaries, screenshots and `__pycache__` from the context.
 
+GitHub Actions (`.github/workflows/build.yml`) builds the image on every
+push/PR; a `v*` tag additionally extracts the static binaries from the image
+into `llama-tui-linux-x86_64.zip` (binaries + LICENSE + README + sha256) and
+attaches it to a GitHub Release.
+
 Build hardening is **always on**, on top of whatever flags you pass:
 `-fstack-protector-strong`, `-D_FORTIFY_SOURCE=2` and full RELRO
 (`-Wl,-z,relro,-z,now`).

@@ -1,0 +1,55 @@
+name: build
+
+# Every push/PR: the Dockerfile must build (it is the build of record).
+# On a v* tag: same image build, then the static binaries are extracted
+# from the runtime image and shipped as a release zip + GitHub Release.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: write # only used for the Release on tags
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image (Dockerfile = build pipeline)
+        run: docker build -t llama-tui .
+
+      - name: Extract static binaries from the runtime image
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          cid=$(docker create llama-tui)
+          docker cp "$cid":/usr/local/bin/llama-tui   .
+          docker cp "$cid":/usr/local/bin/llama-stats .
+          docker rm "$cid"
+
+      - name: Package release zip
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          zip -j llama-tui-linux-x86_64.zip \
+              llama-tui llama-stats LICENSE README.md
+          sha256sum llama-tui-linux-x86_64.zip > llama-tui-linux-x86_64.zip.sha256
+
+      - name: Upload artifact
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-tui-linux-x86_64
+          path: |
+            llama-tui-linux-x86_64.zip
+            llama-tui-linux-x86_64.zip.sha256
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            llama-tui-linux-x86_64.zip
+            llama-tui-linux-x86_64.zip.sha256
+          generate_release_notes: true
