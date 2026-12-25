@@ -233,6 +233,13 @@ namespace {
         std::vector<std::string> owned;
         owned.push_back(std::string("Accept: ") + accept);
         owned.push_back("User-Agent: llama-tui/1.0");
+        // Suppress curl's automatic "Expect: 100-continue" for request bodies
+        // over 1 MB (it kicks in for POST/PUT with COPYPOSTFIELDS). Some
+        // servers/proxies answer without sending "100 Continue" and then parse
+        // the body as empty - llama-server reacts with a 400 "parse error ..."
+        // "attempting to parse an empty input". An empty-valued header removes
+        // curl's default, so big multimodal requests behave like small ones.
+        owned.push_back("Expect:");
         if (force_json) owned.push_back("Content-Type: application/json");
         for (const auto& e : extra) {
             if (e.name.empty() || has_crlf(e.name) || has_crlf(e.value)) continue; // no header injection

@@ -2121,7 +2121,13 @@ static void run_chat_turn() {
     std::string fail_reason;
     int last_prompt_n = 0;
     int ctx_retries = 0;            // forced trims after server-side context errors
-    int req_retries = 0;            // message drops after bad-request (400) errors
+    // Message drops after bad-request (400) errors. A TURN-WIDE total that is
+    // NOT reset by successful rounds: a server that persistently rejects the
+    // image-bearing request makes the model re-issue the same tool call, and
+    // each drop/retry cycle then looks like a "fresh" success - resetting the
+    // counter here looped forever (drop tool result -> model calls read_image
+    // again -> 400 again -> ...) until the tool-round limit.
+    int req_drops = 0;
 
     // live stats for the perf thread
     g_generating = false;
@@ -2389,8 +2395,8 @@ static void run_chat_turn() {
             bool dangling_tc =
                 err.find("Cannot continue an assistant message") != std::string::npos ||
                 err.find("cannot continue an assistant message") != std::string::npos;
-            if (bad_request && req_retries < 5 && msgs.size() > 1) {
-                req_retries++;
+            if (bad_request && req_drops < 8 && msgs.size() > 1) {
+                req_drops++;
                 {
                     std::lock_guard<std::mutex> l(g_msg_mtx);
                     if (dangling_tc) {
@@ -2412,7 +2418,7 @@ static void run_chat_turn() {
                                               : utf8_truncate(err, 160);
                 push_event({"info", "Server rejected the request (" + why +
                     ") - dropped the newest message, retrying (" +
-                    std::to_string(req_retries) + "/3)."});
+                    std::to_string(req_drops) + "/8)."});
                 continue;
             }
             fail_reason = g_abort.load() ? "aborted"
@@ -2424,7 +2430,6 @@ static void run_chat_turn() {
             }
             break;
         }
-        req_retries = 0; // a successful round resets the self-healing budget
         if (g_abort.load()) { fail_reason = "aborted"; break; }
 
         // fill in missing ids/arguments

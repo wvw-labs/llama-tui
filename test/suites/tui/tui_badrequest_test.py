@@ -49,6 +49,25 @@ def main() -> int:
             tui.send_line("tell me MALFORMED")
             tui.pump(2.0)
             checks.expect_in("500 retry answered", "answer 3", tui.text)
+
+        # permanent 400 on every tool-result request: the model re-issues the
+        # same tool call after each drop, so the drop budget must be turn-wide
+        # and end the turn instead of looping until the tool-round limit
+        with Server("persist400_server.py") as url400:
+            with TuiApp("llama-tui-dynamic", url=url400, cols=COLS, rows=ROWS) as tui:
+                tui.pump(1.0)
+                tui.send_line("what time is it")
+                tui.pump(4.0)
+                import re
+                # the raw PTY output contains screen redraws, so count the
+                # unique retry numbers instead of message occurrences
+                nums = [int(m) for m in re.findall(r"retrying \((\d+)/8\)", tui.text)]
+                checks.check("drop budget bounds the retries (<=8)",
+                             bool(nums) and max(nums) <= 8)
+                checks.check("turn ends with a failure",
+                             "Request failed" in tui.text)
+                checks.check("no tool-round-limit runaway",
+                             "Tool round limit" not in tui.text)
     return checks.summary()
 
 
