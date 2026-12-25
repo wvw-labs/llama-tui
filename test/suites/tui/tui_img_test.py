@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Test for the image feature.
+
+User side:   /img opens a directory browser (".." + subdirs + image files of
+             the CWD, UP/DOWN move, ENTER opens/attaches, BACKSPACE/LEFT up),
+             /img <dir> starts the browser there, /img <path> attaches
+             directly, /img clear drops the pending images; attached images
+             ride along with the next message as image_url parts.
+LLM side:    the client injects the read_image tool into every tool list
+             and answers it locally with a multimodal tool result
+             (text + image_url parts).
+"""
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.abspath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..")))
+
+from framework import Checks, Server, TuiApp
+
+COLS, ROWS = 100, 30
+
+# a 1x1 red pixel png and a fake jpeg
+PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4"
+    "890000000d49444154789c626001000000ffff03000006000557bfabd4"
+    "0000000049454e44ae426082")
+JPG = b"\xff\xd8\xff\xe0" + b"x" * 64 + b"\xff\xd9"
+
+
+def main() -> int:
+    checks = Checks()
+    tmp = tempfile.mkdtemp(prefix="llama-tui-img-")
+    with open(os.path.join(tmp, "a.png"), "wb") as f:
+        f.write(PNG)
+    with open(os.path.join(tmp, "b.jpg"), "wb") as f:
+        f.write(JPG)
+    with open(os.path.join(tmp, "notes.txt"), "w") as f:
+        f.write("not an image")
+    os.makedirs(os.path.join(tmp, "sub"))
+    with open(os.path.join(tmp, "sub", "deep.png"), "wb") as f:
+        f.write(PNG)
+
+    with Server("img_server.py") as url:
+        with TuiApp("llama-tui-dynamic", url=url, cols=COLS, rows=ROWS, cwd=tmp) as tui:
+            tui.pump(1.0)
+
+            # --- read_image is injected into the tool list
+            tui.send_line("/tools")
+            tui.pump(1.0)
+            checks.expect_in("read_image listed as built-in", "read_image", tui.text)
+            checks.expect_in("built-in count includes read_image",
+                             "built-in (2 tools)", tui.text)
+
+            # --- /img opens the selector over the CWD images only
+            tui.send_line("/img")
+            tui.pump(0.6)
+            checks.expect_in("selector header", "Select an image", tui.text)
+            checks.expect_in("selector lists a.png", "a.png", tui.text)
+            checks.expect_in("selector lists b.jpg", "b.jpg", tui.text)
+            checks.expect_not_in("selector skips non-images", "notes.txt", tui.text)
+
+            # --- move down to b.jpg (sub/ is listed first) and attach it
+            tui.send(b"\x1b[B")  # -> a.png
+            tui.send(b"\x1b[B")  # -> b.jpg
+            tui.pump(0.3)
+            tui.send(b"\r")
+            tui.pump(0.6)
+            checks.expect_in("ENTER attaches the selected image",
+                             "Attached b.jpg", tui.text)
+
+            # --- the next message carries the image (+ marker on screen)
+            tui.send_line("look at this")
+            tui.pump(1.5)
+            checks.expect_in("user message shows the attachment",
+                             "You: look at this (+1 image)", tui.text)
+            checks.expect_in("model saw the image", "saw image/jpeg image", tui.text)
+
+            # --- /img <path> attaches directly, /img clear drops it
+            tui.send_line("/img a.png")
+            tui.pump(0.6)
+            checks.expect_in("direct path attaches", "Attached a.png", tui.text)
+            tui.send_line("/img clear")
+            tui.pump(0.6)
+            checks.expect_in("/img clear drops pending images",
+                             "Pending images dropped", tui.text)
+
+            # --- the LLM side: read_image tool call, answered client-side
+            tui.send_line("what is this file")
+            tui.pump(2.0)
+            checks.expect_in("tool call announced", "read_image", tui.text)
+            checks.expect_in("image loaded by the tool", "Loaded a.png", tui.text)
+            checks.expect_in("multimodal tool result", "(+1 image)", tui.text)
+            checks.expect_in("model confirms the image", "that is a.png", tui.text)
+
+            # --- selector: ESC cancels
+            tui.send_line("/img")
+            tui.pump(0.6)
+            tui.send(b"\x1b")
+            tui.pump(0.6)
+            checks.expect_in("ESC cancels the selector",
+                             "Image selection cancelled", tui.text)
+
+            # --- directory browser: descend into sub/, attach deep.png
+            tui.send_line("/img")
+            tui.pump(0.6)
+            checks.expect_in("browser shows subdirectories", "sub/", tui.text)
+            tui.send(b"\r")  # ENTER on sub/ (dirs are listed first)
+            tui.pump(0.4)
+            checks.expect_in("ENTER descends into the directory",
+                             "Select an image in sub", tui.text)
+            checks.expect_in("'..' entry shown in subdir", "  > ..", tui.text)
+            tui.send(b"\x1b[B")  # DOWN past ".." to deep.png
+            tui.pump(0.3)
+            tui.send(b"\r")  # ENTER on deep.png
+            tui.pump(0.6)
+            checks.expect_in("image from subdir attaches",
+                             "Attached sub/deep.png", tui.text)
+
+            # --- BACKSPACE goes back up to the CWD
+            tui.send_line("/img sub")
+            tui.pump(0.4)
+            checks.expect_in("/img <dir> opens the browser there",
+                             "Select an image in sub", tui.text)
+            tui.send(b"\x7f")  # BACKSPACE -> parent
+            tui.pump(0.4)
+            checks.expect_in("BACKSPACE goes up",
+                             "Select an image in .", tui.text)
+            tui.send(b"\x1b")
+            tui.pump(0.3)
+
+            # --- in a long session the selector must render at the TAIL of
+            # the buffer (regression: it used to render at g_lines[0], hidden
+            # above the viewport while still swallowing keys = "frozen" app)
+            for i in range(40):
+                tui.send_line(f"filler message {i}")
+                tui.pump(0.3)
+            tui.send_line("/img")
+            tui.pump(1.0)
+            checks.expect_in("selector visible in a long session",
+                             "Select an image", tui.text)
+            tui.send(b"\x1b")
+            tui.pump(0.4)
+
+            # --- webp: llama-server's stb_image cannot decode it; the client
+            # converts to png (ImageMagick/dwebp/ffmpeg) before sending
+            conv = shutil.which("convert") or shutil.which("magick")
+            if conv:
+                subprocess.run([conv, "-size", "4x4", "xc:red",
+                                os.path.join(tmp, "c.webp")],
+                               check=True, capture_output=True)
+                tui.send_line("/img clear")
+                tui.send_line("/img c.webp")
+                tui.pump(0.6)
+                checks.expect_in("webp attaches", "Attached c.webp", tui.text)
+                tui.send_line("look at the webp")
+                tui.pump(1.5)
+                checks.expect_in("webp converted to png for the server",
+                                 "saw image/png(4x4) image", tui.text)
+                os.unlink(os.path.join(tmp, "c.webp"))
+
+                # --- big images are downscaled to the 4 MP cap (2000x2000)
+                subprocess.run([conv, "-size", "3000x3000", "xc:navy",
+                                os.path.join(tmp, "big.webp")],
+                               check=True, capture_output=True)
+                tui.send_line("/img clear")
+                tui.send_line("/img big.webp")
+                tui.pump(1.0)
+                checks.expect_in("big webp attaches", "Attached big.webp", tui.text)
+                tui.send_line("look at the big one")
+                tui.pump(1.5)
+                checks.expect_in("big image downscaled to <=2000px",
+                                 "saw image/png(2000x2000) image", tui.text)
+                os.unlink(os.path.join(tmp, "big.webp"))
+
+    # cleanup
+    for name in ("a.png", "b.jpg", "notes.txt", os.path.join("sub", "deep.png")):
+        try:
+            os.unlink(os.path.join(tmp, name))
+        except OSError:
+            pass
+    try:
+        os.rmdir(os.path.join(tmp, "sub"))
+        os.rmdir(tmp)
+    except OSError:
+        pass
+    return checks.summary()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

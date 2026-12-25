@@ -49,7 +49,7 @@ def main() -> int:
         checks.expect_in("Title", "llama-tui", text)
         checks.expect_in("Connected", "Connected", text)
         checks.expect_in("Tools shown", "MCP servers", text)
-        checks.expect_in("Tools shown (built-in)", "built-in (2 tools)", text)
+        checks.expect_in("Tools shown (built-in)", "built-in (3 tools)", text)
         checks.expect_in("Props shown", "mock-model-Q4_K_M.gguf", text)
         # Stream-derived turn stats on the perf bar (usage + timings, no /metrics)
         checks.expect_in("Turn stats shown", "last: 5 tok", text)

@@ -510,6 +510,410 @@ static void load_context_files() {
     g_messages.insert(g_messages.begin(), make_system(g_context_text));
 }
 
+// ---------------------------------------------------------------- images
+//
+// Two faces of the same feature (a vision model needs an mmproj on the
+// server; the OpenAI API carries images as image_url data URLs):
+//   - /img [filter]  (user): attaches image files to the next message.
+//     Without a path it opens a selector over the image files in the CWD.
+//   - read_image     (model): a client-injected tool, answered locally in
+//     call_tool with a multimodal tool result (text + image_url parts).
+
+static const char* kImageExts[] = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"};
+
+static std::string to_lower(std::string s) {
+    for (auto& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+static bool has_image_ext(const std::string& path) {
+    std::string lower = to_lower(path);
+    for (const char* ext : kImageExts) {
+        size_t n = std::strlen(ext);
+        if (lower.size() >= n && lower.compare(lower.size() - n, n, ext) == 0) return true;
+    }
+    return false;
+}
+
+static const size_t kMaxImageBytes = 16u * 1024 * 1024;
+
+// Format by magic bytes (the extension only opens the selector filter).
+static std::string image_mime_bytes(const std::string& d) {
+    if (d.size() >= 3 && (unsigned char)d[0] == 0xFF && (unsigned char)d[1] == 0xD8) return "image/jpeg";
+    if (d.size() >= 8 && !memcmp(d.data(), "\x89PNG\r\n\x1a\n", 8)) return "image/png";
+    if (d.size() >= 4 && !memcmp(d.data(), "GIF8", 4)) return "image/gif";
+    if (d.size() >= 12 && !memcmp(d.data(), "RIFF", 4) && !memcmp(d.data() + 8, "WEBP", 4)) return "image/webp";
+    if (d.size() >= 2 && d[0] == 'B' && d[1] == 'M') return "image/bmp";
+    return "";
+}
+
+static std::string sh_quote(const std::string& s) {
+    std::string out = "'";
+    for (char c : s) { if (c == '\'') out += "'\\''"; else out += c; }
+    return out + "'";
+}
+
+// Same cap as the llama.cpp web UI (image.constants.ts: MAX_MEGAPIXELS 4):
+// big images make the server's vision encoder crawl and the request huge.
+static const size_t kMaxImagePixels = 4u * 1000 * 1000;
+
+static std::string img_ext_for(const std::string& mime) {
+    if (mime == "image/png") return ".png";
+    if (mime == "image/gif") return ".gif";
+    if (mime == "image/webp") return ".webp";
+    if (mime == "image/bmp") return ".bmp";
+    return ".jpg";
+}
+
+// Image dimensions via ImageMagick (fallback: identify). False when unknown.
+static bool img_dims(const std::string& path, long& w, long& h) {
+    std::string qi = sh_quote(path);
+    for (const char* tool : {"magick identify", "identify"}) {
+        std::string cmd = std::string(tool) + " -format '%w %h' " + qi + " 2>/dev/null";
+        FILE* f = popen(cmd.c_str(), "r");
+        if (!f) continue;
+        int ok = (fscanf(f, "%ld %ld", &w, &h) == 2);
+        pclose(f);
+        if (ok) return true;
+    }
+    return false;
+}
+
+// stb_image (llama-server's decoder) reads png/jpeg/bmp but not gif/webp:
+// those become png. Anything larger than the megapixel cap is downscaled
+// (keeping its format). External tools, first one that works wins.
+static bool img_transcode(const std::string& in_path, const std::string& mime,
+                          std::string& out_mime, std::string& out_data) {
+    char tmpl[] = "/tmp/llama-tui-img-XXXXXX";
+    int fd = mkstemp(tmpl);
+    if (fd < 0) return false;
+    close(fd);
+    // mkstemp needs the X's at the end, so the extension is appended:
+    // ImageMagick picks the encoder from it (and "png:" forces it anyway).
+    bool to_png = (mime == "image/gif" || mime == "image/webp");
+    out_mime = to_png ? "image/png" : mime;
+    std::string out = std::string(tmpl) + img_ext_for(out_mime);
+    std::string qi = sh_quote(in_path), qo = sh_quote(out);
+    std::string enc = to_png ? "png:" : "";
+    std::vector<std::string> cmds;
+    if (to_png && mime == "image/webp") cmds.push_back("dwebp -resize 2000 2000 " + qi + " -o " + qo);
+    cmds.push_back("magick " + qi + " -resize '2000x2000>' " + enc + qo);
+    cmds.push_back("convert " + qi + " -resize '2000x2000>' " + enc + qo);
+    cmds.push_back("ffmpeg -y -i " + qi +
+                   " -vf scale=2000:2000:force_original_aspect_ratio=decrease " + qo);
+    for (const auto& c : cmds) {
+        // read_text_file appends, and out_data arrives holding the ORIGINAL
+        // file bytes - clear it first or the result is old + new concatenated.
+        out_data.clear();
+        if (system((c + " >/dev/null 2>&1").c_str()) == 0 &&
+            read_text_file(out, out_data) && !out_data.empty()) {
+            unlink(tmpl); unlink(out.c_str());
+            return true;
+        }
+    }
+    unlink(tmpl); unlink(out.c_str());
+    return false;
+}
+
+// Load an image file into stb-decodable bytes: png/jpeg/bmp pass through,
+// gif/webp are converted to png. Returns false with a reason in err.
+static bool img_load(const std::string& path, std::string& mime, std::string& data, std::string& err) {
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) { err = "not a file"; return false; }
+    if (!has_image_ext(path)) {
+        err = "not an image file (" + std::string(kImageExts[0]) + " ... )";
+        return false;
+    }
+    if ((size_t)st.st_size > kMaxImageBytes) {
+        err = "image too large (" + fmt_size((size_t)st.st_size) + " > " +
+              fmt_size(kMaxImageBytes) + ")";
+        return false;
+    }
+    if (!read_text_file(path, data) || data.empty()) { err = "cannot read"; return false; }
+    mime = image_mime_bytes(data);
+    if (mime.empty()) { err = "unsupported image format"; return false; }
+    // gif/webp: not decodable by the server. Anything huge: downscale like
+    // the llama.cpp web UI does, so the vision encoder stays fast.
+    long w = 0, h = 0;
+    bool big = img_dims(path, w, h) && (size_t)(w * h) > kMaxImagePixels;
+    if (mime == "image/gif" || mime == "image/webp" || big) {
+        std::string out_mime;
+        if (!img_transcode(path, mime, out_mime, data)) {
+            err = "llama-server needs png/jpeg/bmp (or a smaller image) and no "
+                  "converter found (install dwebp, ImageMagick or ffmpeg)";
+            return false;
+        }
+        mime = out_mime;
+    }
+    return true;
+}
+
+static std::string base64_encode(const std::string& in) {
+    static const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve((in.size() + 2) / 3 * 4);
+    size_t i = 0;
+    while (i + 3 <= in.size()) {
+        unsigned v = ((unsigned char)in[i] << 16) | ((unsigned char)in[i + 1] << 8) | (unsigned char)in[i + 2];
+        out += {T[(v >> 18) & 63], T[(v >> 12) & 63], T[(v >> 6) & 63], T[v & 63]};
+        i += 3;
+    }
+    if (i + 1 == in.size()) {
+        unsigned v = (unsigned char)in[i] << 16;
+        out += {T[(v >> 18) & 63], T[(v >> 12) & 63], '=', '='};
+    } else if (i + 2 == in.size()) {
+        unsigned v = ((unsigned char)in[i] << 16) | ((unsigned char)in[i + 1] << 8);
+        out += {T[(v >> 18) & 63], T[(v >> 12) & 63], T[(v >> 6) & 63], '='};
+    }
+    return out;
+}
+
+// An image_url part as the OpenAI API expects it (data URL).
+static mj::Value image_url_part(const std::string& data_url) {
+    mj::Value iu = mj::mkObj();
+    iu["url"] = mj::mkStr(data_url);
+    mj::Value part = mj::mkObj();
+    part["type"] = mj::mkStr("image_url");
+    part["image_url"] = iu;
+    return part;
+}
+
+// Images attached via /img: sent with the next user message as image_url
+// parts. Only touched by the UI thread (selector, submit, /clear).
+struct PendingImage { std::string name; std::string data_url; };
+static std::vector<PendingImage> g_pending_images;
+
+// Read an image file and attach it to the next message. Returns false (and
+// says why) when the path is not a readable image within the size cap.
+static bool img_attach(const std::string& path) {
+    std::string mime, data, err;
+    if (!img_load(path, mime, data, err)) {
+        add_line(err + ": " + path, 31);
+        return false;
+    }
+    g_pending_images.push_back({path, "data:" + mime + ";base64," + base64_encode(data)});
+    add_line("Attached " + path + " (" + fmt_size(data.size()) + ") - sent with your next message. "
+             "(/img clear drops it, /img again adds more).", 32);
+    return true;
+}
+
+// The /img selector: a directory browser. Shows the subdirectories and the
+// image files of the current directory (optionally filtered by a
+// case-insensitive substring); ENTER/RIGHT descends into a directory,
+// ENTER attaches an image, BACKSPACE/LEFT goes up, ESC/CTRL+C cancels.
+// UI-thread only.
+struct ImgEntry { std::string name; bool dir; };
+struct ImgSelector {
+    bool active = false;
+    std::string dir = ".";      // directory being browsed
+    std::vector<ImgEntry> entries;
+    size_t idx = 0;
+    size_t block_start = 0;     // g_lines index of the header line; list follows
+    size_t block_lines = 0;     // list lines currently occupied (without header)
+};
+static ImgSelector g_img_sel;
+
+// Directory listing: subdirectories first (marked with a trailing /), then
+// image files, each group sorted case-insensitively by name.
+static std::vector<ImgEntry> img_list_dir(const std::string& dir, const std::string& filter) {
+    std::vector<ImgEntry> out;
+    std::string lower_f = to_lower(filter);
+    // ".." entry to go up one level; kept at the top of the list, never
+    // filtered out (it is navigation, not a match candidate).
+    if (!dir.empty() && dir != ".") out.push_back({"..", true});
+    if (DIR* d = opendir(dir.c_str())) {
+        struct dirent* de;
+        while ((de = readdir(d)) != nullptr) {
+            std::string name = de->d_name;
+            if (name == "." || name == "..") continue;
+            std::string full = (dir == "." ? "" : dir + "/") + name;
+            struct stat st;
+            bool is_dir = (stat(full.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
+            if (!is_dir && !has_image_ext(name)) continue;
+            if (!lower_f.empty() && to_lower(name).find(lower_f) == std::string::npos) continue;
+            out.push_back({name, is_dir});
+        }
+        closedir(d);
+    }
+    std::stable_sort(out.begin(), out.end(), [](const ImgEntry& a, const ImgEntry& b) {
+        if (a.dir != b.dir) return a.dir > b.dir;
+        return to_lower(a.name) < to_lower(b.name);
+    });
+    if (!out.empty() && out[0].name == "..") {
+        ImgEntry up = out.front();
+        out.erase(out.begin());
+        out.insert(out.begin(), up); // keep ".." at the very top
+    }
+    return out;
+}
+
+// Full path of the entry under the cursor ("" dir prefix = CWD-relative).
+static std::string img_sel_entry_path(const ImgEntry& e) {
+    return (g_img_sel.dir == "." ? "" : g_img_sel.dir + "/") + e.name;
+}
+
+// Rewrite the whole selector block in place (header + list). Called after
+// every navigation, when the list length may change; leftover lines from a
+// longer previous list are blanked.
+static void img_selector_render() {
+    size_t li = g_img_sel.block_start;
+    if (li < g_lines.size()) {
+        g_lines[li] = Line{"Select an image in " + g_img_sel.dir +
+                           " (UP/DOWN move · ENTER open/attach · BACKSPACE/LEFT up · ESC cancel):",
+                           33, true};
+    }
+    for (size_t i = 0; i < g_img_sel.entries.size(); i++) {
+        li = g_img_sel.block_start + 1 + i;
+        while (g_lines.size() <= li) g_lines.push_back(Line{"", 37, false});
+        bool cur = (i == g_img_sel.idx);
+        bool dir = g_img_sel.entries[i].dir;
+        bool up = (g_img_sel.entries[i].name == "..");
+        g_lines[li] = Line{std::string(cur ? "  > " : "    ") + g_img_sel.entries[i].name +
+                             (dir && !up ? "/" : ""),
+                           cur ? 36 : (dir ? 34 : 37), cur};
+    }
+    for (size_t l = g_img_sel.block_start + 1 + g_img_sel.entries.size();
+         l < g_img_sel.block_start + 1 + g_img_sel.block_lines && l < g_lines.size(); l++) {
+        g_lines[l] = Line{"", 37, false};
+    }
+    g_img_sel.block_lines = g_img_sel.entries.size();
+}
+
+static void img_selector_cancel() {
+    g_img_sel.active = false;
+    add_line("Image selection cancelled.", 33);
+}
+
+// Reload the entry list of the current directory (filter only applies to the
+// initial listing, not to navigation).
+static void img_selector_reload(const std::string& filter) {
+    g_img_sel.entries = img_list_dir(g_img_sel.dir, filter);
+    g_img_sel.idx = 0;
+    img_selector_render();
+}
+
+// Enter a subdirectory (".." goes up).
+static void img_selector_up_dir();
+static void img_selector_down_dir() {
+    if (g_img_sel.entries.empty()) return;
+    const ImgEntry& e = g_img_sel.entries[g_img_sel.idx];
+    if (!e.dir) return;
+    if (e.name == "..") { img_selector_up_dir(); return; }
+    g_img_sel.dir = (g_img_sel.dir == "." ? "" : g_img_sel.dir + "/") + e.name;
+    img_selector_reload("");
+}
+
+// Go up one directory (no-op at ".").
+static void img_selector_up_dir() {
+    if (g_img_sel.dir == "." || g_img_sel.dir.empty()) return;
+    size_t slash = g_img_sel.dir.find_last_of('/');
+    g_img_sel.dir = (slash == std::string::npos) ? "." : g_img_sel.dir.substr(0, slash);
+    img_selector_reload("");
+}
+
+// Open the browser at dir: reserve its block (header + one line per entry)
+// at the TAIL of the buffer, then render into it. block_start must point at
+// the tail - rendering into g_lines[0] overwrites the oldest messages and
+// hides the selector (above the viewport) in long sessions.
+static void img_selector_open(const std::string& dir, const std::string& filter) {
+    g_img_sel = ImgSelector();
+    g_img_sel.dir = dir;
+    g_img_sel.entries = img_list_dir(dir, filter);
+    g_img_sel.active = !g_img_sel.entries.empty();
+    if (!g_img_sel.active) return;
+    g_img_sel.block_start = g_lines.size();
+    add_line("", 33, true); // header placeholder; render fills the text
+    for (size_t i = 0; i < g_img_sel.entries.size(); i++) add_line("", 37);
+    img_selector_render();
+}
+
+static void img_selector_show(const std::string& filter) {
+    img_selector_open(".", filter);
+    if (!g_img_sel.active) {
+        add_line(filter.empty() ? "No images in the current directory."
+                                : "No images matching '" + filter + "' in the current directory.", 33);
+    }
+}
+
+// Key handling while the selector is up: arrows move, ENTER opens a directory
+// or attaches an image, BACKSPACE/LEFT goes up, ESC/CTRL+C cancel; the rest
+// is ignored.
+static void img_selector_keys(const std::string& data) {
+    for (size_t i = 0; i < data.size() && g_img_sel.active; i++) {
+        char c = data[i];
+        if (c == 27) {
+            if (i + 2 < data.size() && data[i + 1] == '[') {
+                char k = data[i + 2];
+                if (k == 'A' && g_img_sel.idx > 0) {
+                    g_img_sel.idx--;
+                    img_selector_render();
+                } else if (k == 'B' && g_img_sel.idx + 1 < g_img_sel.entries.size()) {
+                    g_img_sel.idx++;
+                    img_selector_render();
+                } else if (k == 'C') { // RIGHT: descend into a directory
+                    img_selector_down_dir();
+                } else if (k == 'D') { // LEFT: go up
+                    img_selector_up_dir();
+                }
+                i += 2;
+            } else {
+                img_selector_cancel(); // lone ESC
+            }
+            continue;
+        }
+        if (c == 3) { img_selector_cancel(); continue; }
+        if (c == 13 || c == 10) {
+            if (g_img_sel.entries.empty()) break;
+            const ImgEntry& e = g_img_sel.entries[g_img_sel.idx];
+            if (e.dir) { img_selector_down_dir(); continue; }
+            std::string f = img_sel_entry_path(e);
+            g_img_sel.active = false;
+            img_attach(f);
+            continue;
+        }
+        if (c == 8 || c == 127) { img_selector_up_dir(); continue; } // BACKSPACE
+        // other bytes: ignored
+    }
+}
+
+// The read_image tool definition (OpenAI format), injected into the tool
+// list the client sends with every request. The call is answered client-side
+// in call_tool; the image comes back as an image_url part of the tool result.
+static mj::Value make_read_image_tool() {
+    mj::Value fn = mj::mkObj();
+    fn["name"] = mj::mkStr("read_image");
+    fn["description"] = mj::mkStr(
+        "Load an image file from the working directory and attach it to the "
+        "conversation so you can see it (vision models only). Give the path "
+        "relative to the working directory; png, jpg, jpeg, gif, webp and bmp "
+        "are supported. The image is returned with the tool result.");
+    mj::Value schema = mj::mkObj();
+    schema["type"] = mj::mkStr("object");
+    mj::Value props = mj::mkObj();
+    mj::Value p = mj::mkObj();
+    p["type"] = mj::mkStr("string");
+    p["description"] = mj::mkStr("Path of the image file, relative to the working directory.");
+    props["path"] = p;
+    schema["properties"] = props;
+    mj::Value req = mj::mkArr();
+    req.push(mj::mkStr("path"));
+    schema["required"] = req;
+    fn["parameters"] = schema;
+    mj::Value t = mj::mkObj();
+    t["type"] = mj::mkStr("function");
+    t["function"] = fn;
+    return t;
+}
+
+static bool tools_have_name(const std::vector<mj::Value>& tools, const std::string& name) {
+    for (const auto& t : tools) {
+        if (const mj::Value* fn = t.find("function")) {
+            if (fn->find("name") && fn->find("name")->as_string() == name) return true;
+        }
+    }
+    return false;
+}
+
 // Interactive tool-call prompt (/tools <server> <tool>): the UI thread asks
 // for one value per tool parameter, then executes the tool via POST /tools.
 // Only touched by the UI thread (apply_event / submit / handle_keys); an aux
@@ -823,6 +1227,9 @@ static bool fetch_server_info(ServerInfo& si, std::string& err) {
             }
         } catch (...) {}
     }
+    // The client injects read_image into every tool list (like the client-side
+    // skills): it is answered locally, no server support needed.
+    if (!tools_have_name(si.tools, "read_image")) si.tools.push_back(make_read_image_tool());
     return true;
 }
 
@@ -969,9 +1376,33 @@ static const size_t kToolResultCap = 32u * 1024 * 1024;
 // the list tool is extended with the local skills after the server call.
 // Everything else is a plain POST /tools.
 static std::string call_tool(const std::string& url, const std::string& tool,
-                             const mj::Value& params) {
+                             const mj::Value& params,
+                             std::vector<mj::Value>* images = nullptr) {
     std::string result;
     bool local_hit = false;
+    // read_image is answered client-side: load the file from the CWD and
+    // hand the image back as an image_url part of the tool result.
+    if (tool == "read_image" && params.is_object()) {
+        std::string path;
+        for (const char* key : {"path", "file", "filename", "image"}) {
+            const mj::Value* v = params.find(key);
+            if (v && v->is_string() && !v->str.empty()) { path = v->str; break; }
+        }
+        if (path.empty()) {
+            result = "Error: read_image needs a \"path\" parameter.";
+        } else {
+            std::string mime, data, err;
+            if (!img_load(path, mime, data, err)) {
+                result = "Error: " + err + ": " + path;
+            } else {
+                if (images) images->push_back(image_url_part(
+                    "data:" + mime + ";base64," + base64_encode(data)));
+                result = "Loaded " + path + " (" + fmt_size(data.size()) +
+                         ") - the image is attached to this tool result.";
+            }
+        }
+        local_hit = true;
+    }
     if (is_skills_read_tool(tool) && params.is_object()) {
         for (const char* key : {"name", "skill", "skill_name"}) {
             const mj::Value* v = params.find(key);
@@ -1024,11 +1455,15 @@ static std::string call_tool(const std::string& url, const std::string& tool,
 static void exec_manual_tool(const std::string& server, const std::string& tool,
                              const mj::Value& params) {
     push_line("Tool call: " + server + "." + tool + " " + mj::dump(params), 33, true);
-    std::string result = call_tool(get_url(), tool, params);
+    std::vector<mj::Value> imgs;
+    std::string result = call_tool(get_url(), tool, params, &imgs);
     if (result.size() > 4000) {
         result = utf8_truncate(result, 4000) + " ... (truncated)";
     }
     push_line("  <- " + result, 35);
+    for (size_t i = 0; i < imgs.size(); i++) {
+        push_line("  <- (image attached)", 35);
+    }
 }
 
 // ENTER while a tool call is being collected: take the typed value for the
@@ -1120,6 +1555,14 @@ static void job_tools(const std::string& server, const std::string& tool) {
             if (ms.empty()) builtin.push_back(&e);
             else servers[ms].push_back(&e);
         }
+        // The client-injected read_image tool belongs to the built-in group.
+        static mj::Value read_image_entry;
+        if (!read_image_entry.is_object()) {
+            read_image_entry = mj::mkObj();
+            read_image_entry["tool"] = mj::mkStr("read_image");
+            read_image_entry["definition"] = make_read_image_tool();
+        }
+        builtin.push_back(&read_image_entry);
 
         if (server.empty()) {
             // Built-in tools first (the tools llama-server offers without any
@@ -1816,6 +2259,7 @@ static void run_chat_turn() {
             std::string result;
             mj::Value params;
             std::string perr;
+            std::vector<mj::Value> imgs; // image_url parts (read_image)
             try {
                 params = mj::parse(tc.args);
                 if (!params.is_object()) perr = "arguments must be a JSON object";
@@ -1827,19 +2271,33 @@ static void run_chat_turn() {
                 result = "Error: invalid tool arguments (" + perr +
                 "). Call the tool again with a valid JSON object.";
             } else {
-                // Skills (skills_list/skills_read) are handled client-side
-                // inside call_tool; everything else is a plain POST /tools.
-                result = call_tool(url, tc.name, params);
+                // Skills (skills_list/skills_read) and read_image are handled
+                // client-side inside call_tool; everything else is a plain
+                // POST /tools. read_image hands images back via the out-param.
+                result = call_tool(url, tc.name, params, &imgs);
             }
             if (result.size() > 4000) {
                 result = utf8_truncate(result, 4000) + " ... (truncated)";
             }
-            push_event({"toolres", result});
+            push_event({"toolres", result + (imgs.empty() ? std::string() :
+                " (+" + std::to_string(imgs.size()) + " image)")});
 
             mj::Value tm = mj::mkObj();
             tm["role"] = mj::mkStr("tool");
             tm["tool_call_id"] = mj::mkStr(tc.id);
-            tm["content"] = mj::mkStr(result);
+            if (!imgs.empty()) {
+                // Multimodal tool result: text + image_url parts, the format
+                // llama-server's OpenAI API expects (vision model w/ mmproj).
+                mj::Value carr = mj::mkArr();
+                mj::Value tp = mj::mkObj();
+                tp["type"] = mj::mkStr("text");
+                tp["text"] = mj::mkStr(result);
+                carr.push(tp);
+                for (const auto& im : imgs) carr.push(im);
+                tm["content"] = carr;
+            } else {
+                tm["content"] = mj::mkStr(result);
+            }
             msgs.push_back(tm);
         }
     }
@@ -1985,6 +2443,7 @@ static const HelpEntry kHelpCommands[] = {
     {"/set",      "override a setting at runtime: /set MAX_TOOL_ROUNDS=123"},
     {"/run",      "queue a prompt: /run <prompt> (each runs in a fresh chat); a multi-line paste queues one prompt per line"},
     {"/queue",    "list queued prompts; /queue rm <n> removes one"},
+    {"/img",      "attach an image to the next message: /img [filter] (selector), /img <path>, /img clear"},
     {"/save",     "save the chat to chats/<date>/ (/save X: last X messages, /save X code: last X code blocks)"},
     {"/clear",    "delete chat history, queue and screen"},
     {"/quit",     "exit the app"},
@@ -2366,6 +2825,8 @@ static void run_command(const std::string& cmd) {
             // keep the project context (CLAUDE.md/AGENTS.md) across /clear
             if (!g_context_text.empty()) g_messages.push_back(make_system(g_context_text));
         }
+        g_pending_images.clear();
+        g_img_sel.active = false;
         g_input.clear();
         g_input_pos = 0;
         return;
@@ -2487,6 +2948,38 @@ static void run_command(const std::string& cmd) {
             return;
         }
         run_aux_command([server, tool] { job_tools(server, tool); });
+        return;
+    }
+    if (cmd == "/img" || cmd.compare(0, 5, "/img ") == 0) {
+        // /img            -> browser over the CWD (subdirs + image files)
+        // /img <filter>   -> browser, filtered by substring
+        // /img <dir>      -> browser starting at that directory
+        // /img <path>     -> attach the file directly (when it is an image)
+        // /img clear      -> drop the images attached to the next message
+        std::string arg = (cmd.size() > 5) ? trim_ws(cmd.substr(5)) : std::string();
+        if (arg == "clear") {
+            g_pending_images.clear();
+            add_line("Pending images dropped.", 33);
+            return;
+        }
+        if (g_img_sel.active) img_selector_cancel();
+        if (!arg.empty() && has_image_ext(arg)) {
+            struct stat st;
+            if (stat(arg.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+                img_attach(arg);
+                return;
+            }
+            // not a file: fall through and use it as a selector filter
+        }
+        if (!arg.empty()) {
+            struct stat st;
+            if (stat(arg.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+                img_selector_open(arg, "");
+                if (!g_img_sel.active) add_line("No images or subdirectories in " + arg, 33);
+                return;
+            }
+        }
+        img_selector_show(arg);
         return;
     }
     if (cmd == "/props") { run_aux_command(job_props); return; }
@@ -2640,10 +3133,25 @@ static void submit() {
     g_input_pos = 0;
     g_hist_idx = -1;
     push_history(text);
-    add_line("You: " + text, 36, true);
     mj::Value msg = mj::mkObj();
     msg["role"] = mj::mkStr("user");
     msg["content"] = mj::mkStr(text);
+    // Images attached via /img ride along as image_url parts (OpenAI
+    // multimodal content); the model needs an mmproj on the server.
+    if (!g_pending_images.empty()) {
+        mj::Value carr = mj::mkArr();
+        mj::Value tp = mj::mkObj();
+        tp["type"] = mj::mkStr("text");
+        tp["text"] = mj::mkStr(text);
+        carr.push(tp);
+        for (const auto& im : g_pending_images) carr.push(image_url_part(im.data_url));
+        msg["content"] = carr;
+        add_line("You: " + text + " (+" + std::to_string(g_pending_images.size()) +
+                 (g_pending_images.size() == 1 ? " image)" : " images)"), 36, true);
+        g_pending_images.clear();
+    } else {
+        add_line("You: " + text, 36, true);
+    }
     {
         std::lock_guard<std::mutex> l(g_msg_mtx);
         // Resend after an interrupted/failed turn replaces that turn instead
@@ -2772,6 +3280,11 @@ static void handle_keys(const std::string& incoming) {
     static const std::string kPasteEnd = "\x1b[201~";
     std::string data = g_key_pending + incoming;
     g_key_pending.clear();
+    // The /img selector owns the keyboard while it is up.
+    if (g_img_sel.active) {
+        img_selector_keys(data);
+        return;
+    }
     // Set once the paste-end marker has been seen in this read. A pasted text
     // can contain a literal ESC[201~, which ends paste mode early and is
     // indistinguishable from the real marker. Everything after it in the same

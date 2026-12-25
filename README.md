@@ -85,6 +85,16 @@ with `make screenshots-live` / `python3 test/tools/capture_screenshots.py
   both to tool calls made by the model and to the interactive `/tools <server>
   <tool>` path. Tool names may carry or omit the MCP server prefix (`skills_list`
   vs `list`) – the grouping already conveys the server, so both work.
+- **Image attachments**: `/img [filter]` opens a directory browser over the
+  image files in the working directory (or `/img <path>` attaches a file
+  directly); the attached images ride along with the next message as
+  `image_url` parts (needs a server with an `mmproj`, e.g. `llama-server
+  -m model.gguf --mmproj mmproj.gguf`). Formats are detected by magic bytes;
+  gif/webp are transcoded to png and images over 4 MP are downscaled
+  (ImageMagick), capped at 16 MB each. `/img clear` drops the pending images.
+  The client also injects a built-in `read_image` tool that is answered
+  locally: the model can read an image from the working directory and gets it
+  back as a multimodal tool result (text + `image_url` part).
 - **Activity indicator**: while the LLM is working, the bottom stats line
   shows an animated spinner ("⠋ working") next to the performance stats –
   also while waiting for the first token.
@@ -233,6 +243,7 @@ llama-server -m model.gguf --jinja --tools all
 | `/connect <url>`     | (re)connect to a different server, e.g. `/connect http://host:8080` (a bare `host:port` gets `http://` prepended) |
 | `/run <prompt>`      | queue a prompt; each queued prompt runs as its own chat turn with a fresh context (multi-line paste queues one prompt per line) |
 | `/queue`             | list the queued prompts (`/queue rm <n>` removes one) |
+| `/img`               | attach an image to the next message: `/img` (browser over the CWD), `/img <filter>` (filtered browser), `/img <path>` (attach directly), `/img clear` (drop pending images) |
 | `/save`              | save the chat to `chats/<date>/` (`/save X`: last `X` messages, `/save X code`: last `X` code blocks, `/save code`: all code blocks) |
 | `/set`               | list the current settings                     |
 | `/set NAME=value`    | change a setting at runtime: `URL`, `API_KEY`, `HTTP_TIMEOUT`, `TOOL_TIMEOUT`, `MAX_TOOL_ROUNDS`, `CONNECT_TIMEOUT`, `SSE_TIMEOUT`, `SCROLLBACK`, `LOOP_REPEAT`, `LOOP_NUDGE`, `CA_BUNDLE`, `INSECURE` (case-insensitive, optional `LLAMA_TUI_` prefix; `URL` reconnects, `/set API_KEY=` stays out of the input history) |
@@ -307,7 +318,9 @@ LLAMA_LIVE_URL=http://myhost:8080 make test
 | `suites/tui/tui_tools_call_test.py` | `/tools` grouping (servers → tools) and direct tool calls with parameter prompts |
 | `suites/tui/tui_tools_legacy_test.py` | `/tools` on older llama.cpp builds without the `mcp_server` field (servers derived from `<server>_<tool>` names) |
 | `suites/tui/tui_skills_test.py` | client-side skills: `.claude/skills` merge into list result, read from disk first, server fallback |
+| `suites/tui/tui_img_test.py` | `/img`: selector, directory navigation, direct path, `/img clear`, `read_image` tool with multimodal result, webp/downscale transcoding |
 | `suites/tui/tui_idle_silence_test.py` | idle rewrites no screen rows (selection-safe); busy streams do |
+| `suites/tui/tui_stream_timeout_test.py` | long silent prefill does not trip the SSE deadline (no idle kill while the server processes the prompt) |
 | `suites/tui/tui_set_test.py`        | `/set NAME=value`: confirmation, listing, prefix/case tolerance, validation |
 | `suites/tui/tui_queue_test.py`      | `/run` prompt queue: fresh contexts, `/queue`, `/queue rm`, CTRL+C, `/clear` |
 | `suites/tui/tui_save_test.py`       | `/save`: whole chat, last X messages, last X code blocks, `chats/<date>/` folder, argument validation |

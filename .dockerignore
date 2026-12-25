@@ -1,0 +1,8 @@
+.git
+# keep prebuilt .deps in the context (makes `make deps` a no-op), drop artifacts
+llama-tui
+llama-tui-dynamic
+llama-stats
+llama-stats-dynamic
+docs/screenshots
+__pycache__

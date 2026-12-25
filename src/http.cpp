@@ -346,10 +346,11 @@ bool http_sse(const std::string& url, const std::string& body,
     curl_easy_setopt(raw, CURLOPT_POST, 1L);
     curl_easy_setopt(raw, CURLOPT_COPYPOSTFIELDS, body.c_str());
     curl_easy_setopt(raw, CURLOPT_CONNECTTIMEOUT, g_connect_timeout_sec.load());
-    // idle approximation while the server processes the prompt
-    curl_easy_setopt(raw, CURLOPT_LOW_SPEED_LIMIT, 1L);
-    curl_easy_setopt(raw, CURLOPT_LOW_SPEED_TIME, g_connect_timeout_sec.load());
-    // one overall deadline covering headers + stream
+    // No idle/low-speed kill here, unlike the webui's fetch(): llama-server
+    // sends nothing while it processes the prompt (no SSE comments), so a
+    // long prefill or a model load would trip an idle timer and abort a
+    // perfectly healthy stream. The one overall deadline below covers truly
+    // dead connections instead.
     curl_easy_setopt(raw, CURLOPT_TIMEOUT, g_sse_deadline_sec.load());
     curl_easy_setopt(raw, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(raw, CURLOPT_XFERINFOFUNCTION, xfer_cb);
@@ -383,7 +384,13 @@ bool http_sse(const std::string& url, const std::string& body,
     // Transfer errors take precedence over received data: an abort after
     // some chunks is still an abort, not a successful stream.
     if (rc != CURLE_OK) {
-        if (rc == CURLE_OPERATION_TIMEDOUT) err = "Stream timeout";
+        if (rc == CURLE_OPERATION_TIMEDOUT) {
+            err = st == 0
+                ? "Stream timeout: no response within " + std::to_string(g_sse_deadline_sec.load()) +
+                      " s (server may still be processing; raise SSE_TIMEOUT)"
+                : "Stream timeout after " + std::to_string(g_sse_deadline_sec.load()) +
+                      " s (raise SSE_TIMEOUT for longer generations)";
+        }
         else if (rc == CURLE_WRITE_ERROR || rc == CURLE_ABORTED_BY_CALLBACK) err = "aborted";
         else err = errbuf[0] ? errbuf : curl_easy_strerror(rc);
         return false;

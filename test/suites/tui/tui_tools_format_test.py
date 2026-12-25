@@ -47,9 +47,9 @@ def main() -> int:
 
         checks.expect_in("server list header", "MCP servers (1):", clean)
         checks.expect_in("mcp server listed with count", "lightpanda (2 tools)", clean)
-        checks.expect_in("built-in tools listed with count", "built-in (2 tools)", clean)
+        checks.expect_in("built-in tools listed with count", "built-in (3 tools)", clean)
         # Top-level listing: built-in tools first, then the MCP servers.
-        checks.expect_in("top level: built-in header", "built-in (2 tools):", top_clean)
+        checks.expect_in("top level: built-in header", "built-in (3 tools):", top_clean)
         checks.expect_in("top level: built-in tools listed by name",
                          "get_time [server]", top_clean)
         checks.expect_in("top level: built-in tools listed by name",
