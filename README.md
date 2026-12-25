@@ -70,6 +70,24 @@ with `make screenshots-live` / `python3 test/tools/capture_screenshots.py
   are dropped between turns and between tool rounds, keeping the system
   prompt and the most recent messages. If the server still rejects a prompt
   as context-exhausted, the client trims harder and retries the round.
+  `/compact [focus]` compacts on demand, and with `COMPACT=1`
+  (`/set COMPACT=1` / `LLAMA_TUI_COMPACT=1`) the dropped messages are
+  summarized by the model first and the summary is kept as a system message
+  - so a 2-hour session does not forget why a file was modified 40 tool
+  rounds ago (`/compact <focus>` steers the summary).
+- **Headless / pipe mode**: `llama-tui -p "PROMPT"` (or piped stdin) skips
+  the raw terminal, reads stdin as context, runs the full agentic
+  tool-calling turn and streams the assistant response to stdout - the agent
+  loop as a shell primitive:
+
+  ```sh
+  git diff | llama-tui -p "Review this diff and fix any bugs using edit_file"
+  ```
+
+- **Session resume**: `/save` writes a `.json` state file next to the
+  markdown export; `llama-tui --load <file>` (or `/load <file>` at runtime)
+  picks the session up again - from the JSON state file or from the markdown
+  export - after a closed terminal or a reboot.
 - **Thinking-loop guard**: the client reads along with the streamed
   `reasoning_content` and watches for repetition. When the same sentence
   shows up `LLAMA_TUI_LOOP_REPEAT` times (default 4, `0` = off) within a
@@ -221,6 +239,12 @@ Build hardening is **always on**, on top of whatever flags you pass:
 LLAMA_TUI_URL=http://host:8080 ./llama-tui
 LLAMA_TUI_API_KEY=*** ./llama-tui      # if llama-server runs with an API key
 ./llama-tui --help                     # show help
+
+# headless / pipe mode (no terminal needed):
+git diff | ./llama-tui -p "Review this diff and fix any bugs using edit_file"
+
+# resume a saved session:
+./llama-tui --load chats/2026-06-01/chat-14-22-08.json
 ```
 
 ### Configuration (environment variables)
@@ -241,6 +265,7 @@ LLAMA_TUI_API_KEY=*** ./llama-tui      # if llama-server runs with an API key
 | `LLAMA_TUI_INSECURE`        | –       | `1` = skip TLS verification (self-signed servers; `curl -k` semantics) |
 | `LLAMA_TUI_DEBUG_REQUESTS`  | –       | append every chat request (JSON per line) to this file |
 | `LLAMA_TUI_CONTEXT_FILE`    | –       | load this file as project context instead of `CLAUDE.md` + `AGENTS.md` (`/dev/null` disables it) |
+| `LLAMA_TUI_COMPACT`         | `0`     | `1` = LLM-summarized compaction (the dropped messages are summarized first and kept as a system message) |
 
 The server must be started with `--jinja` (for tool calls) and optionally
 `--tools all`, e.g.:
@@ -273,9 +298,11 @@ llama-server -m model.gguf --jinja --tools all
 | `/run <prompt>`      | queue a prompt; each queued prompt runs as its own chat turn with a fresh context (multi-line paste queues one prompt per line) |
 | `/queue`             | list the queued prompts (`/queue rm <n>` removes one) |
 | `/img`               | attach an image to the next message: `/img` (browser over the CWD), `/img <filter>` (filtered browser), `/img <path>` (attach directly), `/img clear` (drop pending images) |
-| `/save`              | save the chat to `chats/<date>/` (`/save X`: last `X` messages, `/save X code`: last `X` code blocks, `/save code`: all code blocks) |
+| `/save`              | save the chat to `chats/<date>/` as `.md` + resumable `.json` state file (`/save X`: last `X` messages, `/save X code`: last `X` code blocks, `/save code`: all code blocks) |
+| `/compact`           | compact the history now; `/compact <focus>` steers the LLM summary (`COMPACT=1`) |
+| `/load <path>`       | resume a session: load a `/save` `.json` state file or a markdown chat export |
 | `/set`               | list the current settings                     |
-| `/set NAME=value`    | change a setting at runtime: `URL`, `API_KEY`, `HTTP_TIMEOUT`, `TOOL_TIMEOUT`, `MAX_TOOL_ROUNDS`, `CONNECT_TIMEOUT`, `SSE_TIMEOUT`, `SCROLLBACK`, `LOOP_REPEAT`, `LOOP_NUDGE`, `CA_BUNDLE`, `INSECURE` (case-insensitive, optional `LLAMA_TUI_` prefix; `URL` reconnects, `/set API_KEY=` stays out of the input history) |
+| `/set NAME=value`    | change a setting at runtime: `URL`, `API_KEY`, `HTTP_TIMEOUT`, `TOOL_TIMEOUT`, `MAX_TOOL_ROUNDS`, `CONNECT_TIMEOUT`, `SSE_TIMEOUT`, `SCROLLBACK`, `LOOP_REPEAT`, `LOOP_NUDGE`, `CA_BUNDLE`, `INSECURE`, `COMPACT` (case-insensitive, optional `LLAMA_TUI_` prefix; `URL` reconnects, `/set API_KEY=` stays out of the input history) |
 | `/clear`             | delete chat history, `/run` queue and screen  |
 | `/quit` `/q` `/exit` | exit the app                                  |
 
@@ -348,7 +375,7 @@ LLAMA_LIVE_URL=http://myhost:8080 make test
 | `suites/tui/tui_tools_call_test.py` | `/tools` grouping (servers → tools) and direct tool calls with parameter prompts |
 | `suites/tui/tui_tools_legacy_test.py` | `/tools` on older llama.cpp builds without the `mcp_server` field (servers derived from `<server>_<tool>` names) |
 | `suites/tui/tui_skills_test.py` | client-side skills: `.claude/skills` merge into list result, read from disk first, server fallback |
-| `suites/tui/tui_img_test.py` | `/img`: selector, directory navigation, direct path, `/img clear`, `read_image` tool with multimodal result, webp/downscale transcoding |
+| `suites/tui/tui_img_test.py` | `/img`: selector, directory navigation, direct path, `/img clear`, `read_image` tool with multimodal result, webp/downscale transcoding - including the real photos `test/data/slash.jpeg` (JPEG as-is) and `test/data/linus.webp` (WebP → png 2000x1267) |
 | `suites/tui/tui_idle_silence_test.py` | idle rewrites no screen rows (selection-safe); busy streams do |
 | `suites/tui/tui_stream_timeout_test.py` | long silent prefill does not trip the SSE deadline (no idle kill while the server processes the prompt) |
 | `suites/tui/tui_tls_test.py`        | HTTPS end-to-end with a self-signed cert: `LLAMA_TUI_CA_BUNDLE`, `LLAMA_TUI_INSECURE=1`, clear SSL error without a CA |
@@ -356,6 +383,9 @@ LLAMA_LIVE_URL=http://myhost:8080 make test
 | `suites/tui/tui_set_test.py`        | `/set NAME=value`: confirmation, listing, prefix/case tolerance, validation |
 | `suites/tui/tui_queue_test.py`      | `/run` prompt queue: fresh contexts, `/queue`, `/queue rm`, CTRL+C, `/clear` |
 | `suites/tui/tui_save_test.py`       | `/save`: whole chat, last X messages, last X code blocks, `chats/<date>/` folder, argument validation |
+| `suites/tui/tui_headless_test.py`   | headless / pipe mode: `-p PROMPT`, piped stdin, `git diff \| llama-tui -p`, exit codes, `--load` |
+| `suites/tui/tui_compact_test.py`    | `/compact` and `COMPACT`: simple vs LLM-summarized compaction, focus forwarding, summary kept as system message |
+| `suites/tui/tui_load_test.py`       | session resume: `/save` JSON state file, `--load` at startup, `/load` for `.json` and `.md` |
 | `suites/tui/live_server_test.py`    | connection, `/props` and a chat turn against a **real** server (skipped if unreachable) |
 | `suites/tui/stress_pty_test.py`     | measures the render rate while streaming (informational) |
 | `suites/stats/smoke_test.py`        | llama-stats CLI modes (`--plain`/`--json`/`--watch`), exit codes, edge cases |
