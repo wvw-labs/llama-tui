@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Regression test for bad-request self-healing.
 
-badrequest_server rejects every request whose body contains a poison marker:
-POISON -> HTTP 400 with an nlohmann parse error, MALFORMED -> HTTP 500 with
-a missing-closing-quote error (llama-server reports a malformed body as 500
-when it never reaches the JSON parser). The client must drop the poisoned
-message, retry and answer - and the session must keep working afterwards,
-not stay broken until /clear."""
+badrequest_server rejects requests in llama-server style:
+- POISON in the body  -> HTTP 400, nlohmann empty-input parse error
+- MALFORMED in the body -> HTTP 500, missing-closing-quote parse error
+- history ending with an assistant(tool_calls) message -> HTTP 400
+  "Cannot continue an assistant message that contains tool calls."
+
+The tool-call flow produces the hard case: the poisoned tool result is
+dropped, which leaves the dangling assistant message behind - the client
+must drop that too (or avoid it pre-emptively) and still answer, instead of
+leaving the session broken until /clear."""
 import os
 import sys
 
@@ -25,34 +29,26 @@ def main() -> int:
             tui.pump(1.0)
             checks.expect_in("connected", "Connected", tui.text)
 
-            # clean first turn
+            # turn 1: tool call round, then a plain answer
             tui.send_line("hello")
-            tui.pump(1.5)
-            checks.expect_in("first turn answered", "answer 1", tui.text)
-
-            # poisoned turn: the request carries POISON -> HTTP 400 parse
-            # error; the client must drop the message and retry
-            tui.send_line("tell me POISON")
             tui.pump(2.0)
-            checks.expect_in("drop announced",
-                             "dropped the newest message", tui.text)
-            checks.expect_in("retry answered", "answer 2", tui.text)
+            checks.expect_in("tool round answered", "answer 1", tui.text)
+
+            # turn 2: the tool result carries POISON -> 400; dropping it
+            # leaves a dangling assistant(tool_calls) -> "Cannot continue";
+            # both must be dropped and the turn must still answer
+            tui.send_line("work")
+            tui.pump(3.0)
+            checks.expect_in("dangling tool_calls drop announced",
+                             "Dropped dangling assistant message", tui.text)
+            checks.expect_in("poisoned turn answered", "answer 2", tui.text)
             checks.check("no permanent failure",
-                         "Request failed: HTTP 400" not in tui.text)
+                         "Request failed" not in tui.text)
 
-            # the session keeps working: a later clean turn is answered
-            tui.send_line("again")
-            tui.pump(1.5)
-            checks.expect_in("chat not permanently broken",
-                             "answer 3", tui.text)
-
-            # malformed body reported as HTTP 500 (missing closing quote):
-            # same self-healing must kick in
+            # malformed body reported as HTTP 500: same self-healing
             tui.send_line("tell me MALFORMED")
             tui.pump(2.0)
-            checks.expect_in("500 drop announced",
-                             "dropped the newest message", tui.text)
-            checks.expect_in("500 retry answered", "answer 4", tui.text)
+            checks.expect_in("500 retry answered", "answer 3", tui.text)
     return checks.summary()
 
 

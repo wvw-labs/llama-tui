@@ -1807,6 +1807,17 @@ static mj::Value make_assistant(const std::string& text) {
     return am;
 }
 
+// True for an assistant message carrying tool_calls. llama-server wants tool
+// results after every such message; one that ends the history makes it reject
+// the request with "Cannot continue an assistant message that contains tool
+// calls." (HTTP 400).
+static bool msg_has_tool_calls(const mj::Value& m) {
+    const mj::Value* r = m.find("role");
+    if (!r || !r->is_string() || r->str != "assistant") return false;
+    const mj::Value* tc = m.find("tool_calls");
+    return tc && tc->is_array() && !tc->arr.empty();
+}
+
 // Long agentic sessions accumulate history until the context window is
 // exceeded. When the last request used more than ~80% of n_ctx (or the
 // server rejects the prompt as too long), old messages are dropped: a
@@ -2164,6 +2175,25 @@ static void run_chat_turn() {
             }
         }
 
+        // Pre-send invariant: a self-healing drop can leave the history
+        // ending with an assistant(tool_calls) message (its tool results were
+        // dropped) - llama-server rejects that with "Cannot continue ...".
+        // Remove the dangling message here so the round does not burn a retry
+        // on the known 400.
+        bool dropped_dangling = false;
+        {
+            std::lock_guard<std::mutex> l(g_msg_mtx);
+            size_t before = msgs.size();
+            while (msgs.size() > 1 && msg_has_tool_calls(msgs.back())) msgs.pop_back();
+            dropped_dangling = msgs.size() < before;
+            base = std::min(base, msgs.size());
+            if (g_messages.size() > msgs.size()) g_messages.resize(msgs.size());
+        }
+        if (dropped_dangling) {
+            push_event({"info", "Dropped dangling assistant message "
+                "(tool_calls without tool results) before sending."});
+        }
+
         // snapshot of the server info for this round
         std::string model;
         std::vector<mj::Value> tools;
@@ -2353,11 +2383,23 @@ static void run_chat_turn() {
             // message (the poison is usually the most recent one) and retry
             // the round.
             bool bad_request = status == 400 || err_is_malformed_request(err);
-            if (bad_request && req_retries < 3 && msgs.size() > 1) {
+            // llama-server's specific complaint about a dangling
+            // assistant(tool_calls) as the last message: drop that message
+            // directly instead of wasting a retry on it.
+            bool dangling_tc =
+                err.find("Cannot continue an assistant message") != std::string::npos ||
+                err.find("cannot continue an assistant message") != std::string::npos;
+            if (bad_request && req_retries < 5 && msgs.size() > 1) {
                 req_retries++;
                 {
                     std::lock_guard<std::mutex> l(g_msg_mtx);
-                    msgs.pop_back();
+                    if (dangling_tc) {
+                        while (msgs.size() > 1 && msg_has_tool_calls(msgs.back())) {
+                            msgs.pop_back();
+                        }
+                    } else {
+                        msgs.pop_back();
+                    }
                     base = std::min(base, msgs.size());
                     // Mirror the drop into the committed history when the
                     // working set shrank below it (the poison may be an old
@@ -2382,6 +2424,7 @@ static void run_chat_turn() {
             }
             break;
         }
+        req_retries = 0; // a successful round resets the self-healing budget
         if (g_abort.load()) { fail_reason = "aborted"; break; }
 
         // fill in missing ids/arguments
