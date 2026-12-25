@@ -44,6 +44,7 @@ TUI_SUITES = [
     "suites/tui/tui_queue_test.py",
     "suites/tui/tui_context_test.py",
     "suites/tui/tui_context_compaction_test.py",
+    "suites/tui/tui_badrequest_test.py",
     "suites/tui/tui_save_test.py",
     "suites/tui/tui_headless_test.py",
     "suites/tui/tui_compact_test.py",

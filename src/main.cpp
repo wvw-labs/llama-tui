@@ -2007,6 +2007,26 @@ static bool err_is_context(const std::string& err) {
     return lower.find("context") != std::string::npos;
 }
 
+// True when the server's error describes a malformed request body (broken
+// JSON: missing quote, unbalanced brace/bracket, empty input). llama-server
+// reports this as HTTP 400 with an nlohmann parse error - or as HTTP 500
+// when the body never reaches the JSON parser - so match on the error text,
+// not just the status code.
+static bool err_is_malformed_request(const std::string& err) {
+    std::string lower = err;
+    for (auto& c : lower) c = (char)std::tolower((unsigned char)c);
+    static const char* needles[] = {
+        "parse_error", "parse error", "invalid_request_error",
+        "json.exception", "malformed", "unterminated",
+        "missing closing quote", "unexpected end of input",
+        "invalid string",
+    };
+    for (const char* n : needles) {
+        if (lower.find(n) != std::string::npos) return true;
+    }
+    return false;
+}
+
 static size_t queue_size() {
     std::lock_guard<std::mutex> l(g_queue_mtx);
     return g_prompt_queue.size();
@@ -2090,6 +2110,7 @@ static void run_chat_turn() {
     std::string fail_reason;
     int last_prompt_n = 0;
     int ctx_retries = 0;            // forced trims after server-side context errors
+    int req_retries = 0;            // message drops after bad-request (400) errors
 
     // live stats for the perf thread
     g_generating = false;
@@ -2322,6 +2343,36 @@ static void run_chat_turn() {
                     continue;
                 }
             }
+            // Bad request (HTTP 400, or a parse error the server reports as
+            // 5xx): the server rejects the request itself - usually a message
+            // in the history it cannot parse (a broken tool result, an
+            // interrupted-turn artifact, malformed JSON with a missing quote
+            // or unbalanced brace, ...). Such an error is permanent:
+            // retrying sends the same poison and fails the same way, leaving
+            // the session broken until /clear. Heal instead: drop the newest
+            // message (the poison is usually the most recent one) and retry
+            // the round.
+            bool bad_request = status == 400 || err_is_malformed_request(err);
+            if (bad_request && req_retries < 3 && msgs.size() > 1) {
+                req_retries++;
+                {
+                    std::lock_guard<std::mutex> l(g_msg_mtx);
+                    msgs.pop_back();
+                    base = std::min(base, msgs.size());
+                    // Mirror the drop into the committed history when the
+                    // working set shrank below it (the poison may be an old
+                    // message, not just this turn's).
+                    if (g_messages.size() > msgs.size()) {
+                        g_messages.resize(msgs.size());
+                    }
+                }
+                std::string why = err.empty() ? ("HTTP " + std::to_string(status))
+                                              : utf8_truncate(err, 160);
+                push_event({"info", "Server rejected the request (" + why +
+                    ") - dropped the newest message, retrying (" +
+                    std::to_string(req_retries) + "/3)."});
+                continue;
+            }
             fail_reason = g_abort.load() ? "aborted"
             : (err.empty() ? ("HTTP " + std::to_string(status)) : err);
             if (g_abort.load()) {
@@ -2439,8 +2490,12 @@ static void run_chat_turn() {
         if ((completed || msgs.size() > base) && g_messages.size() >= base) {
             if (!completed) {
                 // some rounds (with tool results) happened before the failure: keep them
-                // and close the turn so the history stays well-formed
-                msgs.push_back(make_assistant("[Generation interrupted: " + fail_reason + "]"));
+                // and close the turn so the history stays well-formed. Keep the
+                // reason short - the full error is on screen, and a 2 KB server
+                // error blob in the history is resent with every request.
+                std::string reason = fail_reason;
+                if (reason.size() > 200) reason = utf8_truncate(reason, 200) + " ...";
+                msgs.push_back(make_assistant("[Generation interrupted: " + reason + "]"));
             }
             g_messages.insert(g_messages.end(), msgs.begin() + (long)base, msgs.end());
         } else if (g_messages.size() == base && base > 0) {

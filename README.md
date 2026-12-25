@@ -371,6 +371,7 @@ LLAMA_LIVE_URL=http://myhost:8080 make test
 | `suites/tui/tui_live_rate_test.py`  | live tokens/s tracks the present speed (reasoning → answer transition) |
 | `suites/tui/tui_loop_guard_test.py` | thinking-loop guard: cut off looping reasoning, nudge, direct answer |
 | `suites/tui/tui_context_compaction_test.py` | context compaction: server-side context-exhausted retry, history trimmed between turns |
+| `suites/tui/tui_badrequest_test.py` | bad-request self-healing: HTTP 400 parse error drops the poisoned message, retries, session keeps working |
 | `suites/tui/tui_tools_format_test.py` | `/tools` output: descriptions cut to 2 lines, ellipsised, no dangling dash |
 | `suites/tui/tui_tools_call_test.py` | `/tools` grouping (servers → tools) and direct tool calls with parameter prompts |
 | `suites/tui/tui_tools_legacy_test.py` | `/tools` on older llama.cpp builds without the `mcp_server` field (servers derived from `<server>_<tool>` names) |
