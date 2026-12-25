@@ -153,8 +153,8 @@ apk add gcc g++ make perl curl-static curl-dev openssl-dev \
        zlib-static zstd-static c-ares-dev libidn2-static libunistring-static \
        libpsl-static nghttp2-static brotli-static
 
-make deps       # once: populate .deps/lib (system libs first, APK fallback,
-                # OpenSSL + libpsl built from source)
+make deps       # once: populate .deps/lib (system libs first, APK fallback;
+                # libpsl always from source, OpenSSL from source if not system)
 make            # both static binaries: llama-tui + llama-stats (default)
 make release    # static + stripped (smaller)
 make dynamic    # dynamically linked (for development only)
@@ -162,8 +162,9 @@ make dynamic    # dynamically linked (for development only)
 
 Requires `g++` (C++17) and `make`; `make deps` populates `.deps/lib/` -
 preferably from system-installed static libs (the `apk add` list below),
-falling back to fetching Alpine packages, and always builds OpenSSL from
-source (no static Alpine package; needs `perl`). See
+falling back to fetching Alpine packages. OpenSSL is taken from the system
+(`libssl.a`, e.g. via `openssl-dev`) when present, otherwise built from
+source (needs `perl`); libpsl is always built from source. See
 `scripts/fetch-deps.sh`. On other distros drop the equivalent static `.a`
 files into `.deps/lib/`.
 
@@ -300,7 +301,8 @@ test/
     tui/              llama-tui suites (chat client)
     stats/            llama-stats suites (dashboard)
   mocks/              mock llama-server implementations
-  tools/              interactive debug helpers (capture_frame, live_perf_probe)
+  tools/              debug helpers: capture_frame, capture_screenshots,
+                      live_perf_probe
 ```
 
 Each suite is **self-contained**: it starts the mock servers it needs on
@@ -349,6 +351,8 @@ LLAMA_LIVE_URL=http://myhost:8080 make test
 | `suites/tui/tui_img_test.py` | `/img`: selector, directory navigation, direct path, `/img clear`, `read_image` tool with multimodal result, webp/downscale transcoding |
 | `suites/tui/tui_idle_silence_test.py` | idle rewrites no screen rows (selection-safe); busy streams do |
 | `suites/tui/tui_stream_timeout_test.py` | long silent prefill does not trip the SSE deadline (no idle kill while the server processes the prompt) |
+| `suites/tui/tui_tls_test.py`        | HTTPS end-to-end with a self-signed cert: `LLAMA_TUI_CA_BUNDLE`, `LLAMA_TUI_INSECURE=1`, clear SSL error without a CA |
+| `suites/tui/tui_context_test.py`    | project context: `CLAUDE.md`/`AGENTS.md` injection, `LLAMA_TUI_CONTEXT_FILE` override, kept across `/clear` |
 | `suites/tui/tui_set_test.py`        | `/set NAME=value`: confirmation, listing, prefix/case tolerance, validation |
 | `suites/tui/tui_queue_test.py`      | `/run` prompt queue: fresh contexts, `/queue`, `/queue rm`, CTRL+C, `/clear` |
 | `suites/tui/tui_save_test.py`       | `/save`: whole chat, last X messages, last X code blocks, `chats/<date>/` folder, argument validation |
@@ -426,7 +430,8 @@ to other local users via the process list. Exit status: `0` reachable,
 
 ```
 src/json.hpp      minimal JSON parser/serializer (header-only) - shared
-src/http.hpp      HTTP/1.1 client over sockets (incl. chunked + SSE) - shared
+src/http.hpp      HTTP client over statically linked libcurl (TLS, chunked,
+                  content-encoding, SSE; abort callback) - shared
 src/http.cpp
 src/main.cpp      llama-tui: TUI (rendering, input, chat/tool logic)
 src/sanitize.hpp  terminal-escape sanitiser - shared by both binaries
@@ -450,7 +455,7 @@ binaries.
   `SSL_CERT_FILE`/`CURL_CA_BUNDLE`, `LLAMA_TUI_CA_BUNDLE` or `/set CA_BUNDLE=`).
   Self-signed server? `LLAMA_TUI_INSECURE=1` or `/set INSECURE=1` skips
   verification (`curl -k` semantics). The static libs are fetched once with
-  `make deps` (Alpine packages + a source-built OpenSSL; see
+  `make deps` (Alpine packages + source builds for OpenSSL/libpsl; see
   `scripts/fetch-deps.sh`).
 - Secrets stay out of argv and the input history: `llama-stats` takes the API
   key from `--api-key-file` or `LLAMA_STATS_API_KEY` (never `--api-key` on the
