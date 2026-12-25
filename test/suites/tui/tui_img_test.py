@@ -208,6 +208,36 @@ def main() -> int:
                                  "saw image/png(2000x2000) image", tui.text)
                 os.unlink(os.path.join(tmp, "big.webp"))
 
+        # --- the >=8 MB multimodal regression: three ~2.6 MB pngs (1055x1491,
+        # under the 4 MP cap, sent untranscoded) push the chat request past
+        # 8 MB. libcurl 8.24.0's COPYPOSTFIELDS sent an EMPTY chunked body
+        # there; the mock answers the llama-server style 400 for an empty body.
+        bigs = []
+        for i in (1, 2, 3):
+            p = os.path.join(tmp, "big%d.png" % i)
+            subprocess.run(["magick", "-size", "1055x1491", "plasma:fractal",
+                            "+noise", "Random", "-attenuate", "0.1", "-depth", "8",
+                            p], check=True)
+            bigs.append(p)
+        total = sum(os.path.getsize(p) for p in bigs)
+        checks.check("test images exceed 8 MB raw (base64 ~1.33x)", total > 6 * 1024 * 1024)
+        with Server("bigimg_server.py") as url_big:
+            with TuiApp("llama-tui-dynamic", url=url_big, cols=COLS, rows=ROWS, cwd=tmp) as tui:
+                tui.pump(1.0)
+                tui.send_line("read big1.png, big2.png and big3.png with read_image")
+                tui.pump(4.0)
+                checks.expect_in("three big images loaded", "Loaded big3.png", tui.text)
+                checks.expect_in("big multimodal request answered",
+                                 "all seen", tui.text)
+                checks.check("no 400 on the >8 MB request",
+                             "rejected" not in tui.text)
+                import re as _re
+                m = _re.search(r"request was (\d+) bytes", tui.text)
+                checks.check("request body arrived intact (>8 MB)",
+                             bool(m) and int(m.group(1)) > 8 * 1024 * 1024)
+        for p in bigs:
+            os.unlink(p)
+
     # cleanup
     for name in ("a.png", "b.jpg", "notes.txt", "slash.jpeg", "linus.webp",
                  os.path.join("sub", "deep.png")):

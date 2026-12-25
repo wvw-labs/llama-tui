@@ -234,11 +234,9 @@ namespace {
         owned.push_back(std::string("Accept: ") + accept);
         owned.push_back("User-Agent: llama-tui/1.0");
         // Suppress curl's automatic "Expect: 100-continue" for request bodies
-        // over 1 MB (it kicks in for POST/PUT with COPYPOSTFIELDS). Some
-        // servers/proxies answer without sending "100 Continue" and then parse
-        // the body as empty - llama-server reacts with a 400 "parse error ..."
-        // "attempting to parse an empty input". An empty-valued header removes
-        // curl's default, so big multimodal requests behave like small ones.
+        // over 1 MB: it costs a 1 s stall and confuses servers/proxies that
+        // answer without "100 Continue". An empty-valued header removes
+        // curl's default.
         owned.push_back("Expect:");
         if (force_json) owned.push_back("Content-Type: application/json");
         for (const auto& e : extra) {
@@ -299,7 +297,18 @@ HttpResult http_request(const std::string& url, const std::string& method,
         curl_easy_setopt(raw, CURLOPT_SSL_VERIFYPEER, 0L);
         curl_easy_setopt(raw, CURLOPT_SSL_VERIFYHOST, 0L);
     }
-    if (!body.empty()) curl_easy_setopt(raw, CURLOPT_COPYPOSTFIELDS, body.c_str());
+    // POSTFIELDS + explicit size, NOT COPYPOSTFIELDS: libcurl 8.24.0 switches
+    // COPYPOSTFIELDS to chunked encoding for bodies >= 8 MB and then sends an
+    // EMPTY body (observed: 7 MB -> Content-Length, 8 MB+ -> "Transfer-Encoding:
+    // chunked" with zero chunks). llama-server parses that as "" and answers
+    // 400 "parse_error.101 ... attempting to parse an empty input" - which hit
+    // every multimodal request whose base64 images pushed the body past 8 MB.
+    // POSTFIELDS uses the pointer directly (valid for the synchronous perform)
+    // and the explicit size forces Content-Length at any body size.
+    if (!body.empty()) {
+        curl_easy_setopt(raw, CURLOPT_POSTFIELDS, body.c_str());
+        curl_easy_setopt(raw, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body.size());
+    }
 
     CURLcode rc = curl_easy_perform(raw);
     long status = 0;
@@ -351,7 +360,10 @@ bool http_sse(const std::string& url, const std::string& body,
     curl_easy_setopt(raw, CURLOPT_URL, url.c_str());
     curl_easy_setopt(raw, CURLOPT_HTTPHEADER, sg.l);
     curl_easy_setopt(raw, CURLOPT_POST, 1L);
-    curl_easy_setopt(raw, CURLOPT_COPYPOSTFIELDS, body.c_str());
+    // POSTFIELDS + explicit size instead of COPYPOSTFIELDS: see the comment in
+    // http_request - COPYPOSTFIELDS sends an empty chunked body for >= 8 MB.
+    curl_easy_setopt(raw, CURLOPT_POSTFIELDS, body.c_str());
+    curl_easy_setopt(raw, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body.size());
     curl_easy_setopt(raw, CURLOPT_CONNECTTIMEOUT, g_connect_timeout_sec.load());
     // No idle/low-speed kill here, unlike the webui's fetch(): llama-server
     // sends nothing while it processes the prompt (no SSE comments), so a
