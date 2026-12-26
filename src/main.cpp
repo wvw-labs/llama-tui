@@ -1818,6 +1818,29 @@ static bool msg_has_tool_calls(const mj::Value& m) {
     return tc && tc->is_array() && !tc->arr.empty();
 }
 
+// The comparable text of a message: plain string content, or the text parts
+// of a multimodal content array (user messages sent with /img attachments
+// carry an array). Used to recognise "the same message again" on resend -
+// comparing only string content missed every image message, so resending
+// after a failed turn stacked the identical message twice in the history.
+static std::string msg_content_text(const mj::Value& m) {
+    const mj::Value* c = m.find("content");
+    if (!c) return "";
+    if (c->is_string()) return c->str;
+    if (c->is_array()) {
+        std::string out;
+        for (const auto& p : c->arr) {
+            const mj::Value* t = p.find("text");
+            if (t && t->is_string()) {
+                if (!out.empty()) out += "\n";
+                out += t->str;
+            }
+        }
+        return out;
+    }
+    return "";
+}
+
 // Long agentic sessions accumulate history until the context window is
 // exceeded. When the last request used more than ~80% of n_ctx (or the
 // server rejects the prompt as too long), old messages are dropped: a
@@ -2348,13 +2371,25 @@ static void run_chat_turn() {
             mj::Value am = make_assistant(content);
             if (!reasoning.empty()) am["reasoning_content"] = mj::mkStr(reasoning);
             msgs.push_back(am);
-            // System role, not user: the nudge repeats (up to 3x per turn,
-            // and across turns in the history). As a user message the model
-            // counts it as "the user repeating themselves"; as system it is
-            // just an instruction.
+            // System role, not user: as a user message the model counts the
+            // nudge as "the user repeating themselves"; as system it is just
+            // an instruction. Never stack identical nudges: a turn can nudge
+            // up to 3 times and the nudges stay in the history - several
+            // identical system messages read to the model like the user
+            // resending the same message. Drop any earlier identical nudge.
+            std::string nudge = get_loop_nudge();
+            for (size_t i = msgs.size(); i-- > 0;) {
+                const mj::Value* rr = msgs[i].find("role");
+                const mj::Value* cc = msgs[i].find("content");
+                if (rr && rr->is_string() && rr->str == "system" &&
+                    cc && cc->is_string() && cc->str == nudge) {
+                    msgs.erase(msgs.begin() + (long)i);
+                    break;
+                }
+            }
             mj::Value um = mj::mkObj();
             um["role"] = mj::mkStr("system");
-            um["content"] = mj::mkStr(get_loop_nudge());
+            um["content"] = mj::mkStr(nudge);
             msgs.push_back(um);
             continue;
         }
@@ -3615,8 +3650,7 @@ static void submit() {
         for (size_t k = g_messages.size(); k-- > 0;) {
             const mj::Value* r = g_messages[k].find("role");
             if (!r || !r->is_string() || r->str != "user") continue;
-            const mj::Value* c = g_messages[k].find("content");
-            if (!c || !c->is_string() || c->str != text) break;
+            if (msg_content_text(g_messages[k]) != text) break;
             // k is the last user message with this content; check the tail
             bool interrupted_tail = false;
             for (size_t j = k + 1; j < g_messages.size(); j++) {

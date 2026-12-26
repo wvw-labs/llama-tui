@@ -37,6 +37,7 @@ TUI_SUITES = [
     "suites/tui/tui_tools_legacy_test.py",
     "suites/tui/tui_skills_test.py",
     "suites/tui/tui_img_test.py",
+    "suites/tui/tui_resend_test.py",
     "suites/tui/tui_idle_silence_test.py",
     "suites/tui/tui_stream_timeout_test.py",
     "suites/tui/tui_set_test.py",
