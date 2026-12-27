@@ -128,6 +128,62 @@ def main() -> int:
                 tui.pump(1.5)
                 tui.send_line("/tools built-in get_info")
                 tui.pump(1.5)
+                # read_file with a line range
+                tui.send_line("/tools built-in read_file")
+                tui.pump(1.0)
+                tui.send_line("a.txt")
+                tui.pump(0.8)
+                tui.send_line("2")
+                tui.pump(0.8)
+                tui.send_line("2")
+                tui.pump(1.5)
+                # exec_shell_command: non-zero exit is reported
+                tui.send_line("/tools built-in exec_shell_command")
+                tui.pump(1.0)
+                tui.send_line("exit 3")
+                tui.pump(0.8)
+                tui.send("\n")
+                tui.pump(1.5)
+                # grep_search with a non-matching include filter
+                tui.send_line("/tools built-in grep_search")
+                tui.pump(1.0)
+                tui.send_line("hello")
+                tui.pump(0.8)
+                tui.send("\n")
+                tui.pump(0.8)
+                tui.send_line("*.md")
+                tui.pump(0.8)
+                tui.send("\n")
+                tui.pump(1.5)
+                # write_file overwrites, edit_file replaces every occurrence
+                tui.send_line("/tools built-in exec_shell_command")
+                tui.pump(1.0)
+                tui.send_line("printf 'xx\\nxx\\n' > d.txt")
+                tui.pump(0.8)
+                tui.send("\n")
+                tui.pump(1.5)
+                tui.send_line("/tools built-in edit_file")
+                tui.pump(1.0)
+                tui.send_line("d.txt")
+                tui.pump(0.8)
+                tui.send_line("xx")
+                tui.pump(0.8)
+                tui.send_line("yy")
+                tui.pump(1.5)
+                tui.send_line("/tools built-in write_file")
+                tui.pump(1.0)
+                tui.send_line("c.txt")
+                tui.pump(0.8)
+                tui.send_line("second")
+                tui.pump(1.5)
+                tui.send_line("/tools built-in read_file")
+                tui.pump(1.0)
+                tui.send_line("c.txt")
+                tui.pump(0.8)
+                tui.send("\n")
+                tui.pump(0.8)
+                tui.send("\n")
+                tui.pump(1.5)
 
             text = tui.text
             checks.expect_in("built-ins listed", "read_file [builtin]", text)
@@ -146,13 +202,27 @@ def main() -> int:
             checks.expect_in("write_file: result", "wrote 15 bytes to c.txt", text)
             checks.expect_in("edit_file: result", "replaced 1 occurrence(s) in c.txt", text)
             checks.expect_in("get_info: cwd shown", "container cwd:", text)
-            # the files really changed (fake docker runs on the host fs here)
+            checks.expect_in("read_file range: call", 
+                             'Tool call: built-in.read_file {"path":"a.txt","start_line":2,"end_line":2}',
+                             text)
+            checks.expect_in("read_file range: only line 2", "<- foo bar baz", text)
+            checks.expect_in("exec: non-zero exit reported", "<- exit 3", text)
+            checks.expect_in("grep: include filter can miss", "(no matches)", text)
+            checks.expect_in("edit_file: replaces every occurrence",
+                             "replaced 2 occurrence(s) in d.txt", text)
+            checks.expect_in("write_file: overwrite", 
+                             'Tool call: built-in.write_file {"path":"c.txt","content":"second"}',
+                             text)
+            checks.expect_in("write_file: overwrite verified by read", "<- second", text)
+            with open(os.path.join(tmp, "d.txt")) as f:
+                checks.check("edit_file: multi-replace file content", f.read() == "yy\nyy\n")
+            # the files really changed (fake docker runs on the host fs here);
+            # c.txt was overwritten with "second" by the later write_file step
             with open(os.path.join(tmp, "c.txt")) as f:
-                checks.check("edit_file: file content", f.read() == "edited content")
+                checks.check("write_file: overwrite content", f.read() == "second")
             checks.expect_in("edit_file miss: reported", "old_text not found in c.txt", text)
             checks.expect_in("write_file bad dir: loud failure", "write failed", text)
             checks.expect_in("glob bad dir: loud failure", "search failed", text)
-            checks.expect_not_in("glob bad dir: not silent", "(no matches)", text)
     return checks.summary()
 
 

@@ -385,15 +385,27 @@ inline std::string exec(const std::string& name, const mj::Value& params,
         if (pattern.empty()) { err = "grep_search needs a \"pattern\" parameter"; return {}; }
         std::string path = pstr(params, "path");
         if (path.empty()) path = ".";
-        std::string cmd = "grep -rEn";
-        if (pbool(params, "ignore_case")) cmd += "i";
         std::string inc = pstr(params, "include");
-        if (!inc.empty()) cmd += " --include=" + sq(inc);
-        cmd += " -e " + sq(pattern) + " " + sq(path);
+        std::string cmd;
+        if (!inc.empty()) {
+            // busybox grep has no --include: filter the files with find
+            cmd = "cd -- " + sq(path) + " && find . -name " + sq(inc) +
+                  " -type f -exec grep -Hn";
+        } else {
+            cmd = "grep -rEn";
+        }
+        if (pbool(params, "ignore_case")) cmd += "i";
+        cmd += " -e " + sq(pattern);
+        if (inc.empty()) cmd += " " + sq(path);
+        else cmd += " {} +";
         CapResult r = shd(cmd);
         if (!r.err.empty()) { err = r.err; return {}; }
-        if (r.status == 1) return "(no matches)";
-        if (r.status != 0) { err = "grep failed (exit " + std::to_string(r.status) + ")"; return {}; }
+        if (inc.empty() && r.status == 1) return "(no matches)";
+        if (r.status != 0 && r.out.empty()) {
+            err = "grep failed (exit " + std::to_string(r.status) + ")";
+            return {};
+        }
+        if (r.out.empty()) return "(no matches)";
         return r.out;
     }
     err = "unknown built-in tool: " + name;
