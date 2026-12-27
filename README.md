@@ -277,6 +277,7 @@ git diff | ./llama-tui -p "Review this diff and fix any bugs using edit_file"
 | `LLAMA_TUI_API_KEY`         | –       | bearer token                           |
 | `LLAMA_TUI_HTTP_TIMEOUT`    | `10`    | info fetch timeout in s (`/props`, `/v1/models`, `/tools`) |
 | `LLAMA_TUI_TOOL_TIMEOUT`    | `120`   | tool execution timeout in s (`POST /tools`) |
+| `LLAMA_TUI_TOOL_OUTPUT_KB`  | `128`   | max tool result size in KB – applies to built-ins, MCP servers and the server's own tools alike (`0` = unlimited) |
 | `LLAMA_TUI_MAX_TOOL_ROUNDS` | `300`   | tool-call rounds per chat turn         |
 | `LLAMA_TUI_CONNECT_TIMEOUT` | `30`    | TCP connect timeout in s               |
 | `LLAMA_TUI_SSE_TIMEOUT`     | `1800`  | overall deadline of one chat stream in s |
@@ -382,7 +383,7 @@ llama-server -m model.gguf --jinja --tools all
 | `/compact`           | compact the history now; `/compact <focus>` steers the LLM summary (`COMPACT=1`) |
 | `/load <path>`       | resume a session: load a `/save` `.json` state file or a markdown chat export |
 | `/set`               | list the current settings                     |
-| `/set NAME=value`    | change a setting at runtime: `URL`, `API_KEY`, `HTTP_TIMEOUT`, `TOOL_TIMEOUT`, `MAX_TOOL_ROUNDS`, `CONNECT_TIMEOUT`, `SSE_TIMEOUT`, `SCROLLBACK`, `LOOP_REPEAT`, `LOOP_NUDGE`, `CA_BUNDLE`, `INSECURE`, `COMPACT` (case-insensitive, optional `LLAMA_TUI_` prefix; `URL` reconnects, `/set API_KEY=` stays out of the input history) |
+| `/set NAME=value`    | change a setting at runtime: `URL`, `API_KEY`, `HTTP_TIMEOUT`, `TOOL_TIMEOUT`, `TOOL_OUTPUT_KB`, `MAX_TOOL_ROUNDS`, `CONNECT_TIMEOUT`, `SSE_TIMEOUT`, `SCROLLBACK`, `LOOP_REPEAT`, `LOOP_NUDGE`, `CA_BUNDLE`, `INSECURE`, `COMPACT` (case-insensitive, optional `LLAMA_TUI_` prefix; `URL` reconnects, `/set API_KEY=` stays out of the input history) |
 | `/clear`             | delete chat history, `/run` queue and screen; re-load `.env`, `mcp.json` and `CLAUDE.md`/`AGENTS.md` like a fresh start |
 | `/quit` `/q` `/exit` | exit the app                                  |
 

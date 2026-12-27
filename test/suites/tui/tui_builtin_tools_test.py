@@ -46,6 +46,8 @@ def main() -> int:
                 f.write("hello world\nfoo bar baz\n")
             with open(os.path.join(tmp, "b.txt"), "w") as f:
                 f.write("nothing here\n")
+            with open(os.path.join(tmp, "big.txt"), "w") as f:
+                f.write("x" * (200 * 1024))  # > the 128 KB tool-output cap
 
             env = {"PATH": bindir + os.pathsep + os.environ["PATH"],
                    "LLAMA_TUI_MCP_DOCKER": "sandbox"}
@@ -184,6 +186,15 @@ def main() -> int:
                 tui.pump(0.8)
                 tui.send("\n")
                 tui.pump(1.5)
+                # a 200 KB file hits the TOOL_OUTPUT_KB cap (default 128)
+                tui.send_line("/tools built-in read_file")
+                tui.pump(1.0)
+                tui.send_line("big.txt")
+                tui.pump(0.8)
+                tui.send("\n")
+                tui.pump(0.8)
+                tui.send("\n")
+                tui.pump(2.0)
 
             text = tui.text
             checks.expect_in("built-ins listed", "read_file [builtin]", text)
@@ -214,6 +225,26 @@ def main() -> int:
                              'Tool call: built-in.write_file {"path":"c.txt","content":"second"}',
                              text)
             checks.expect_in("write_file: overwrite verified by read", "<- second", text)
+            # the cap itself: TOOL_OUTPUT_KB=1 with a 2 KB file - the marker
+            # survives the 4000-char display truncation this way
+            with open(os.path.join(tmp, "mid.txt"), "w") as f:
+                f.write("y" * 2048)
+            env2 = {"PATH": bindir + os.pathsep + os.environ["PATH"],
+                    "LLAMA_TUI_MCP_DOCKER": "sandbox",
+                    "LLAMA_TUI_TOOL_OUTPUT_KB": "1"}
+            with TuiApp("llama-tui-dynamic", url=llama_url, cols=COLS,
+                        rows=ROWS, env=env2, cwd=tmp) as tui9:
+                tui9.pump(2.5)
+                tui9.send_line("/tools built-in read_file")
+                tui9.pump(1.0)
+                tui9.send_line("mid.txt")
+                tui9.pump(0.8)
+                tui9.send("\n")
+                tui9.pump(0.8)
+                tui9.send("\n")
+                tui9.pump(1.5)
+            checks.expect_in("tool output cap: 1 KB cap truncates",
+                             "truncated to 1 KB", tui9.text)
             with open(os.path.join(tmp, "d.txt")) as f:
                 checks.check("edit_file: multi-replace file content", f.read() == "yy\nyy\n")
             # the files really changed (fake docker runs on the host fs here);
