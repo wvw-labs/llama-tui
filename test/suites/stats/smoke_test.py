@@ -52,6 +52,9 @@ def main() -> int:
         # the server's documented throughput gauges are preferred over the
         # counter-derived averages (mock: gauge 43.5 vs derived 42)
         checks.check("plain: gauge throughput shown", "43.5" in out)
+        # disk prompt cache + spec per-position (documented metrics)
+        checks.check("plain: cache disk line", "12 saves" in out and "3 files" in out)
+        checks.check("plain: spec per-pos", "p0:600" in out and "p1:150" in out)
         checks.check("plain: slots table", "busy" in out or "idle" in out)
         checks.check("plain: spec decode", "accepted" in out)
         checks.check("plain: lora", "lora 1" in out)
@@ -66,6 +69,10 @@ def main() -> int:
         checks.check("json: derived", '"live_tps"' in out)
         checks.check("json: throughput gauges",
                      '"predicted_tokens_seconds"' in out and '"prompt_tokens_seconds"' in out)
+        checks.check("json: disk cache metrics",
+                     '"llamacpp:prompt_cache_disk_saves_total"' in out)
+        checks.check("json: spec per-pos",
+                     '"spec_per_pos"' in out and '"position"' in out)
         checks.check("json: uptime", '"uptime"' in out and '"tool_sec"' in out)
 
         # exit codes

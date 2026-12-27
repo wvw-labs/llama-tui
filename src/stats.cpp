@@ -246,6 +246,27 @@ Snapshot Collector::collect() {
         getm("llamacpp:spec_decode_num_drafts_total", s.spec_drafts_total);
         getm("llamacpp:prompt_tokens_seconds", s.prompt_tokens_seconds);
         getm("llamacpp:predicted_tokens_seconds", s.predicted_tokens_seconds);
+        getm("llamacpp:prompt_cache_disk_saves_total", s.cache_disk_saves_total);
+        getm("llamacpp:prompt_cache_disk_save_bytes_total", s.cache_disk_save_bytes_total);
+        getm("llamacpp:prompt_cache_disk_save_seconds_total", s.cache_disk_save_seconds_total);
+        getm("llamacpp:prompt_cache_disk_loads_total", s.cache_disk_loads_total);
+        getm("llamacpp:prompt_cache_disk_load_bytes_total", s.cache_disk_load_bytes_total);
+        getm("llamacpp:prompt_cache_disk_load_seconds_total", s.cache_disk_load_seconds_total);
+        getm("llamacpp:prompt_cache_disk_evictions_total", s.cache_disk_evictions_total);
+        getm("llamacpp:prompt_cache_disk_files", s.cache_disk_files);
+        getm("llamacpp:prompt_cache_disk_bytes", s.cache_disk_bytes);
+        // skips_total carries a reason label (lora/min_tokens/quota): sum it
+        for (const auto& smp : s.metrics) {
+            if (smp.name == "llamacpp:prompt_cache_disk_skips_total") {
+                s.cache_disk_skips_total += smp.value;
+            } else if (smp.name == "llamacpp:spec_decode_num_accepted_tokens_per_pos_total") {
+                auto it = smp.labels.find("position");
+                if (it != smp.labels.end()) {
+                    s.spec_per_pos.push_back({(int)std::atoi(it->second.c_str()), smp.value});
+                }
+            }
+        }
+        std::sort(s.spec_per_pos.begin(), s.spec_per_pos.end());
 
         // Throughput: prefer the server's documented gauges when present,
         // otherwise derive from the counters (graceful when missing).
@@ -340,6 +361,20 @@ mj::Value Snapshot::to_json(const std::string& server) const {
     derived["prompt_tps_avg"] = mj::Value::mkNum(prompt_tps_avg);
     derived["predicted_tokens_seconds"] = mj::Value::mkNum(predicted_tokens_seconds);
     derived["prompt_tokens_seconds"] = mj::Value::mkNum(prompt_tokens_seconds);
+    derived["cache_disk_saves_total"] = mj::Value::mkNum(cache_disk_saves_total);
+    derived["cache_disk_loads_total"] = mj::Value::mkNum(cache_disk_loads_total);
+    derived["cache_disk_evictions_total"] = mj::Value::mkNum(cache_disk_evictions_total);
+    derived["cache_disk_skips_total"] = mj::Value::mkNum(cache_disk_skips_total);
+    derived["cache_disk_files"] = mj::Value::mkNum(cache_disk_files);
+    derived["cache_disk_bytes"] = mj::Value::mkNum(cache_disk_bytes);
+    mj::Value per_pos = mj::Value::mkArr();
+    for (const auto& pp : spec_per_pos) {
+        mj::Value e = mj::Value::mkObj();
+        e["position"] = mj::Value::mkNum((double)pp.first);
+        e["accepted"] = mj::Value::mkNum(pp.second);
+        per_pos.push(e);
+    }
+    derived["spec_per_pos"] = per_pos;
     derived["has_live"] = mj::Value::mkBool(has_live);
     derived["live_tps"] = mj::Value::mkNum(live_tps);
     derived["spec_accept_ratio"] = mj::Value::mkNum(spec_accept_ratio);

@@ -285,6 +285,27 @@ std::string build_frame(const Snapshot& s, const RenderOpts& o) {
             opt(kv("spec", fmt_num(s.spec_accepted_total) + " / " +
             fmt_num(s.spec_draft_total) + " accepted (" + pct + ")  \xc2\xb7  " +
             fmt_num(s.spec_drafts_total) + " verifications", P));
+            if (!s.spec_per_pos.empty()) {
+                std::string pos;
+                for (const auto& pp : s.spec_per_pos) {
+                    if (!pos.empty()) pos += "  \xc2\xb7  ";
+                    pos += "p" + std::to_string(pp.first) + ":" + fmt_num(pp.second);
+                }
+                opt(kv("spec pos", pos, P));
+            }
+        }
+
+        // Disk prompt cache: only when something happened (all zeros without
+        // --cache-disk - then the line is skipped, not shown as noise).
+        if (s.cache_disk_saves_total > 0.0 || s.cache_disk_loads_total > 0.0 ||
+            s.cache_disk_evictions_total > 0.0 || s.cache_disk_skips_total > 0.0 ||
+            s.cache_disk_files > 0.0 || s.cache_disk_bytes > 0.0) {
+            opt(kv("cache", fmt_num(s.cache_disk_saves_total) + " saves  \xc2\xb7  " +
+            fmt_num(s.cache_disk_loads_total) + " loads  \xc2\xb7  " +
+            fmt_num(s.cache_disk_evictions_total) + " evict  \xc2\xb7  " +
+            fmt_num(s.cache_disk_skips_total) + " skip  \xc2\xb7  " +
+            fmt_num(s.cache_disk_files) + " files (" +
+            fmt_num(s.cache_disk_bytes) + " B)", P));
         }
     } else {
         opt("  " + P.dim("--metrics enables cumulative stats; "

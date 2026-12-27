@@ -74,6 +74,21 @@ struct Snapshot {
     // the averages are derived from the counters instead).
     double prompt_tokens_seconds = -1.0;    // avg prompt throughput (tokens/s)
     double predicted_tokens_seconds = -1.0; // avg generation throughput (tokens/s)
+    // Disk prompt cache (llamacpp:prompt_cache_disk_*; all 0 without
+    // --cache-disk, the line is only shown when something happened).
+    double cache_disk_saves_total = 0.0;
+    double cache_disk_save_bytes_total = 0.0;
+    double cache_disk_save_seconds_total = 0.0;
+    double cache_disk_loads_total = 0.0;
+    double cache_disk_load_bytes_total = 0.0;
+    double cache_disk_load_seconds_total = 0.0;
+    double cache_disk_evictions_total = 0.0;
+    double cache_disk_skips_total = 0.0;    // summed over the reason labels
+    double cache_disk_files = 0.0;
+    double cache_disk_bytes = 0.0;
+    // Accepted draft tokens per draft position (spec-decode; labeled
+    // position="N", absent without spec-decode).
+    std::vector<std::pair<int, double>> spec_per_pos;
 
     // /lora-adapters (optional)
     bool has_lora = false;
