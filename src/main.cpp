@@ -779,10 +779,17 @@ static mj::Value image_url_part(const std::string& data_url) {
 // parts. Only touched by the UI thread (selector, submit, /clear).
 struct PendingImage { std::string name; std::string data_url; };
 static std::vector<PendingImage> g_pending_images;
+// Hard cap on the images riding along with one message.
+static const size_t kMaxPendingImages = 8;
 
 // Read an image file and attach it to the next message. Returns false (and
 // says why) when the path is not a readable image within the size cap.
 static bool img_attach(const std::string& path) {
+    if (g_pending_images.size() >= kMaxPendingImages) {
+        add_line("Image limit: " + std::to_string(kMaxPendingImages) +
+                 " per message (/img clear drops them).", 33);
+        return false;
+    }
     std::string mime, data, err;
     if (!img_load(path, mime, data, err)) {
         add_line(err + ": " + path, 31);
@@ -1567,10 +1574,20 @@ static std::string call_tool(const std::string& url, const std::string& tool,
             if (!img_load(path, mime, data, err)) {
                 result = "Error: " + err + ": " + path;
             } else {
-                if (images) images->push_back(image_url_part(
-                    "data:" + mime + ";base64," + base64_encode(data)));
-                result = "Loaded " + path + " (" + fmt_size(data.size()) +
-                         ") - the image is attached to this tool result.";
+                std::string data_url = "data:" + mime + ";base64," + base64_encode(data);
+                // TOOL_READ_KB applies to the image too: the encoded data
+                // URL must fit the cap (images over 4 MP were already
+                // downscaled by img_load).
+                long cap_kb = g_tool_read_kb.load();
+                if (cap_kb > 0 && (long)data_url.size() > cap_kb * 1024) {
+                    result = "Error: image too large: " +
+                             std::to_string(data_url.size() / 1024) + " KB > " +
+                             std::to_string(cap_kb) + " KB cap (TOOL_READ_KB)";
+                } else {
+                    if (images) images->push_back(image_url_part(data_url));
+                    result = "Loaded " + path + " (" + fmt_size(data.size()) +
+                             ") - the image is attached to this tool result.";
+                }
             }
         }
         local_hit = true;
@@ -2186,6 +2203,11 @@ static size_t trim_messages(std::vector<mj::Value>& msgs, int prompt_n, bool for
         size_t len = 0;
         if (const mj::Value* c = m.find("content")) {
             if (c->is_string()) len += c->str.size();
+            else if (c->is_array()) {
+                for (const mj::Value& p : c->arr) {
+                    if (p.find("image_url")) len += 2000; // fixed per-image estimate
+                }
+            }
         }
         if (const mj::Value* rc = m.find("reasoning_content")) {
             if (rc->is_string()) len += rc->str.size();
@@ -2229,6 +2251,12 @@ static size_t msg_chars(const mj::Value& m) {
                 if (const mj::Value* t = p.find("text")) {
                     if (t->is_string()) len += t->str.size();
                 }
+                // Image parts count towards the budget too, so old images
+                // are dropped with the rest of the history instead of riding
+                // along free. The vision encoder's output is bounded (a few
+                // hundred tokens regardless of file size), so a fixed
+                // estimate (~660 tokens) is used, not the data URL size.
+                if (p.find("image_url")) len += 2000;
             }
         }
     }
@@ -4545,8 +4573,18 @@ int main(int argc, char** argv) {
     //   LLAMA_TUI_LOOP_NUDGE=        message sent to the model when the loop guard trips
     g_http_timeout = env_long("LLAMA_TUI_HTTP_TIMEOUT", 10);
     g_tool_timeout = env_long("LLAMA_TUI_TOOL_TIMEOUT", 120);
-    g_tool_read_kb = env_long("LLAMA_TUI_TOOL_READ_KB", 128);
-    g_tool_write_kb = env_long("LLAMA_TUI_TOOL_WRITE_KB", 128);
+    // 0 = unlimited is allowed here, so parse like SCROLLBACK (env_long
+    // would reject 0 and fall back to the default).
+    if (const char* v = std::getenv("LLAMA_TUI_TOOL_READ_KB")) {
+        char* end = nullptr;
+        long n = std::strtol(v, &end, 10);
+        if (end != v && *end == '\0' && n >= 0) g_tool_read_kb = n;
+    }
+    if (const char* v = std::getenv("LLAMA_TUI_TOOL_WRITE_KB")) {
+        char* end = nullptr;
+        long n = std::strtol(v, &end, 10);
+        if (end != v && *end == '\0' && n >= 0) g_tool_write_kb = n;
+    }
     g_max_tool_rounds = (int)std::min<long>(env_long("LLAMA_TUI_MAX_TOOL_ROUNDS", 300), 1000000);
     http_set_connect_timeout(env_long("LLAMA_TUI_CONNECT_TIMEOUT", 30));
     http_set_sse_deadline(env_long("LLAMA_TUI_SSE_TIMEOUT", 1800));

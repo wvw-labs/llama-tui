@@ -222,7 +222,9 @@ def main() -> int:
         total = sum(os.path.getsize(p) for p in bigs)
         checks.check("test images exceed 8 MB raw (base64 ~1.33x)", total > 6 * 1024 * 1024)
         with Server("bigimg_server.py") as url_big:
-            with TuiApp("llama-tui-dynamic", url=url_big, cols=COLS, rows=ROWS, cwd=tmp) as tui:
+            # TOOL_READ_KB=0: these images are deliberately >8 MB
+            with TuiApp("llama-tui-dynamic", url=url_big, cols=COLS, rows=ROWS,
+                        cwd=tmp, env={"LLAMA_TUI_TOOL_READ_KB": "0"}) as tui:
                 tui.pump(1.0)
                 tui.send_line("read big1.png, big2.png and big3.png with read_image")
                 tui.pump(4.0)
@@ -237,6 +239,34 @@ def main() -> int:
                              bool(m) and int(m.group(1)) > 8 * 1024 * 1024)
         for p in bigs:
             os.unlink(p)
+
+    # --- TOOL_READ_KB applies to read_image: slash.jpeg (~150 KB encoded)
+    # exceeds the default 128 KB cap and is rejected. IMG_READ_PATH must be
+    # in the mock's environment, so it gets its own server instance.
+    with Server("img_server.py", env={"IMG_READ_PATH": "slash.jpeg"}) as url_cap:
+        with TuiApp("llama-tui-dynamic", url=url_cap, cols=COLS, rows=ROWS,
+                    cwd=tmp) as tui_cap:
+            tui_cap.pump(1.0)
+            tui_cap.send_line("what is this file")
+            tui_cap.pump(2.5)
+    checks.expect_in("read_image KB cap rejects big image",
+                     "image too large", tui_cap.text)
+
+    # --- at most 8 images ride along with one message
+    smalls = []
+    for i in range(9):
+        p = os.path.join(tmp, "p%d.png" % i)
+        with open(p, "wb") as f:
+            f.write(PNG)
+        smalls.append(p)
+    with TuiApp("llama-tui-dynamic", url=url, cols=COLS, rows=ROWS, cwd=tmp) as tui_lim:
+        tui_lim.pump(1.0)
+        for i in range(9):
+            tui_lim.send_line("/img p%d.png" % i)
+            tui_lim.pump(0.4)
+    checks.expect_in("image limit per message", "Image limit: 8", tui_lim.text)
+    for p in smalls:
+        os.unlink(p)
 
     # cleanup
     for name in ("a.png", "b.jpg", "notes.txt", "slash.jpeg", "linus.webp",

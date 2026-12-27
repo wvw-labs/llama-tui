@@ -127,10 +127,13 @@ class Handler(BaseHTTPRequestHandler):
                 # read_image answered with a multimodal tool result
                 final("that is a.png")
             elif role == "user":
+                # IMG_READ_PATH picks the file the tool call asks for
+                import os as _os
+                path = _os.environ.get("IMG_READ_PATH", "a.png")
                 sse({"choices": [{"index": 0, "delta": {"role": "assistant",
                     "tool_calls": [{"index": 0, "id": "call_img_1", "type": "function",
                         "function": {"name": "read_image",
-                                     "arguments": json.dumps({"path": "a.png"})}}]},
+                                     "arguments": json.dumps({"path": path})}}]},
                     "finish_reason": None}]})
                 sse({"choices": [{"index": 0, "delta": {},
                                   "finish_reason": "tool_calls"}]})
