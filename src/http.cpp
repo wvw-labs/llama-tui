@@ -136,6 +136,8 @@ namespace {
         size_t cap = 0;
         bool overflow = false;
         const HttpAbortFn* aborted = nullptr;
+        HttpHeaderList* headers = nullptr; // http_request: response headers
+        std::string hdr_line;              // header callback: partial line
 
         // SSE mode: incoming bytes are fed through the line parser.
         const std::function<void(const std::string&)>* on_event = nullptr;
@@ -216,6 +218,31 @@ namespace {
         return abort_signalled(c.aborted) ? 1 : 0;
     }
 
+    // Header callback: collects the response headers (status line included,
+    // so the first empty-line separator and anything before it is skipped).
+    size_t header_cb(char* data, size_t sz, size_t n, void* ud) {
+        WriteCtx& c = *(WriteCtx*)ud;
+        size_t total = sz * n;
+        if (!c.headers || c.headers->size() >= 128) return total;
+        c.hdr_line.append(data, total);
+        size_t e = c.hdr_line.find('\n');
+        if (e == std::string::npos) return total; // incomplete line, wait
+        std::string l = c.hdr_line.substr(0, e);
+        c.hdr_line.erase(0, e + 1);
+        if (!l.empty() && l.back() == '\r') l.pop_back();
+        if (l.empty()) { c.hdr_line.clear(); return total; } // end of header block
+        size_t colon = l.find(':');
+        if (colon == std::string::npos) return total;
+        HttpHeader h;
+        h.name = l.substr(0, colon);
+        h.value = l.substr(colon + 1);
+        size_t b = h.value.find_first_not_of(" \t");
+        h.value = (b == std::string::npos) ? std::string()
+                                           : h.value.substr(b);
+        c.headers->push_back(std::move(h));
+        return total;
+    }
+
     // RAII helpers
     struct EasyHandle {
         CURL* h;
@@ -273,6 +300,7 @@ HttpResult http_request(const std::string& url, const std::string& method,
     ctx.body = &res.body;
     ctx.cap = max_body_bytes;
     ctx.aborted = &aborted;
+    ctx.headers = &res.headers;
 
     SlistGuard sg;
     setup_headers(sg, extra_headers, "*/*", !body.empty());
@@ -290,6 +318,8 @@ HttpResult http_request(const std::string& url, const std::string& method,
     curl_easy_setopt(raw, CURLOPT_XFERINFODATA, &ctx);
     curl_easy_setopt(raw, CURLOPT_WRITEFUNCTION, write_cb);
     curl_easy_setopt(raw, CURLOPT_WRITEDATA, &ctx);
+    curl_easy_setopt(raw, CURLOPT_HEADERFUNCTION, header_cb);
+    curl_easy_setopt(raw, CURLOPT_HEADERDATA, &ctx);
     curl_easy_setopt(raw, CURLOPT_ACCEPT_ENCODING, ""); // auto-decode gzip/br/zstd
     curl_easy_setopt(raw, CURLOPT_ERRORBUFFER, errbuf);
     if (const char* ca = find_ca_bundle()) curl_easy_setopt(raw, CURLOPT_CAINFO, ca);
@@ -333,7 +363,7 @@ bool http_sse(const std::string& url, const std::string& body,
               const HttpHeaderList& extra_headers,
               const HttpAbortFn& aborted,
               const std::function<void(const std::string&)>& on_event,
-              std::string& err, long& status) {
+              std::string& err, long& status, const std::string& method) {
     curl_init_once();
     status = 0;
     err.clear();
@@ -359,11 +389,15 @@ bool http_sse(const std::string& url, const std::string& body,
     char errbuf[CURL_ERROR_SIZE] = {0};
     curl_easy_setopt(raw, CURLOPT_URL, url.c_str());
     curl_easy_setopt(raw, CURLOPT_HTTPHEADER, sg.l);
-    curl_easy_setopt(raw, CURLOPT_POST, 1L);
-    // POSTFIELDS + explicit size instead of COPYPOSTFIELDS: see the comment in
-    // http_request - COPYPOSTFIELDS sends an empty chunked body for >= 8 MB.
-    curl_easy_setopt(raw, CURLOPT_POSTFIELDS, body.c_str());
-    curl_easy_setopt(raw, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body.size());
+    if (method == "GET") {
+        curl_easy_setopt(raw, CURLOPT_HTTPGET, 1L);
+    } else {
+        curl_easy_setopt(raw, CURLOPT_POST, 1L);
+        // POSTFIELDS + explicit size instead of COPYPOSTFIELDS: see the comment in
+        // http_request - COPYPOSTFIELDS sends an empty chunked body for >= 8 MB.
+        curl_easy_setopt(raw, CURLOPT_POSTFIELDS, body.c_str());
+        curl_easy_setopt(raw, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body.size());
+    }
     curl_easy_setopt(raw, CURLOPT_CONNECTTIMEOUT, g_connect_timeout_sec.load());
     // No idle/low-speed kill here, unlike the webui's fetch(): llama-server
     // sends nothing while it processes the prompt (no SSE comments), so a

@@ -8,6 +8,11 @@
 // - Skills: the client extends the server's skills_list result with the
 //   Claude-compatible skills found in .claude/skills under the CWD, and
 //   answers skills_read from the CWD first (server only as fallback).
+// - MCP: the client also speaks MCP itself for the servers in mcp.json
+//   (see mcp.hpp): http/sse servers via their HTTP transports, stdio servers
+//   per call in a fresh process inside the LLAMA_TUI_MCP_DOCKER container
+//   (docker exec - required for stdio; never run directly on the host).
+//   Their tools join the tool lists as "<server>_<tool>".
 // - Performance data: counters and timings from the OpenAI stream itself
 //   (usage + timings chunks, requested via stream_options include_usage)
 //   + /props. No /metrics dependency.
@@ -27,6 +32,8 @@
 #include "http.hpp"
 #include "sanitize.hpp"
 #include "skills.hpp"
+#include "mcp.hpp"
+#include "builtin_tools.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -77,6 +84,17 @@ static std::mutex g_state_mtx;
 static std::string g_model;                // full model ID for API requests
 static std::string g_model_short;          // short name for display
 static std::vector<mj::Value> g_tools;     // OpenAI tool definitions
+
+// MCP servers from mcp.json (path via LLAMA_TUI_MCP_CONFIG). Loaded at
+// startup and on /mcp reload; read by the chat worker, aux jobs and the UI,
+// so every access goes through g_mcp_mtx (the config is small - copy it).
+static std::mutex g_mcp_mtx;
+static mcp::Config g_mcp;
+
+static mcp::Config mcp_config() {
+    std::lock_guard<std::mutex> l(g_mcp_mtx);
+    return g_mcp;
+}
 static std::atomic<int> g_n_ctx{0};        // context window from /props (0 = unknown)
 static std::atomic<bool> g_connected{false};
 static std::atomic<bool> g_connecting{false};
@@ -490,6 +508,66 @@ static mj::Value make_system(const std::string& text) {
 // to the model) and prepends the combined content as a single system message
 // (one message, so context trimming keeps it: it only preserves g_messages[0]
 // when that is a system message). /clear re-inserts it from g_context_text.
+// .env files for the app's own LLAMA_TUI_* configuration: KEY=VALUE lines
+// (# comments, optional quotes). Loaded from ~/.config/llama-tui/.env and
+// then ./.env - the project file complements/overrides the home one; real
+// environment variables are never touched. Re-applied on /clear.
+static void load_dotenv_files() {
+    // Names a previous .env load set (so a later file may override them,
+    // while real environment variables stay untouched).
+    static std::vector<std::string> dotenv_names;
+    std::vector<std::string> files;
+    const char* home = std::getenv("HOME");
+    if (home && *home) {
+        files.push_back(std::string(home) + "/.config/llama-tui/.env");
+    }
+    files.push_back(".env");
+    for (const auto& f : files) {
+        FILE* fp = fopen(f.c_str(), "r");
+        if (!fp) continue;
+        int count = 0;
+        char line[8192];
+        while (fgets(line, sizeof line, fp)) {
+            std::string s = line;
+            while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+            size_t b = s.find_first_not_of(" \t");
+            if (b == std::string::npos || s[b] == '#') continue;
+            size_t eq = s.find('=');
+            if (eq == std::string::npos) continue;
+            std::string name = s.substr(0, eq);
+            size_t nb = name.find_first_not_of(" \t");
+            name = (nb == std::string::npos) ? std::string() : name.substr(nb);
+            size_t ne = name.find_last_not_of(" \t");
+            if (ne != std::string::npos) name = name.substr(0, ne + 1);
+            if (name.empty()) continue;
+            std::string value = s.substr(eq + 1);
+            size_t vb = value.find_first_not_of(" \t");
+            value = (vb == std::string::npos) ? std::string() : value.substr(vb);
+            size_t ve = value.find_last_not_of(" \t");
+            if (ve != std::string::npos) value = value.substr(0, ve + 1);
+            // strip one layer of matching quotes
+            if (value.size() >= 2 &&
+                ((value.front() == '"' && value.back() == '"') ||
+                 (value.front() == '\'' && value.back() == '\''))) {
+                value = value.substr(1, value.size() - 2);
+            }
+            bool from_dotenv = false;
+            for (const auto& n : dotenv_names) {
+                if (n == name) { from_dotenv = true; break; }
+            }
+            if (getenv(name.c_str()) != nullptr && !from_dotenv) continue; // real env wins
+            setenv(name.c_str(), value.c_str(), 1);
+            if (!from_dotenv) dotenv_names.push_back(name);
+            count++;
+        }
+        fclose(fp);
+        if (count > 0) {
+            push_line("Loaded .env from " + f + " (" + std::to_string(count) +
+                      " var(s))", 90);
+        }
+    }
+}
+
 static void load_context_files() {
     std::vector<std::string> files;
     if (const char* cf = std::getenv("LLAMA_TUI_CONTEXT_FILE")) {
@@ -925,6 +1003,60 @@ static bool tools_have_name(const std::vector<mj::Value>& tools, const std::stri
     return false;
 }
 
+// ---------------------------------------------------------------- MCP (mcp.json)
+
+// Load the MCP config from all sources (user home, project directory,
+// LLAMA_TUI_MCP_CONFIG - later ones complement/override, see mcp.hpp) and
+// announce it. Runs on the main thread before the first connect, and on the
+// aux thread for /mcp reload (and /clear).
+static void load_mcp_config(bool announce) {
+    const char* env = std::getenv("LLAMA_TUI_MCP_CONFIG");
+    mcp::Config cfg = mcp::load_config(env ? env : "");
+    {
+        std::lock_guard<std::mutex> l(g_mcp_mtx);
+        g_mcp = cfg;
+    }
+    if (!announce) return;
+    if (!cfg.error.empty()) {
+        push_line("MCP: " + cfg.error, 31);
+    }
+    if (cfg.path.empty()) {
+        // no config file found: silent, MCP is optional
+    } else if (cfg.servers.empty()) {
+        push_line("MCP: no servers in " + cfg.path, 90);
+    } else {
+        push_line("MCP: " + std::to_string(cfg.servers.size()) +
+                  " server(s) from " + cfg.path, 32);
+    }
+    // Servers defined in several config files: the later file won.
+    for (const auto& w : cfg.warnings) push_line("MCP: " + w, 33);
+}
+
+// Append the tools of all configured MCP servers to a list of OpenAI tool
+// definitions (named "<server>_<tool>", like llama.cpp's MCP tools).
+static void append_mcp_tools(std::vector<mj::Value>& defs) {
+    mcp::Config cfg = mcp_config();
+    if (cfg.servers.empty()) return;
+    std::vector<std::string> errors;
+    auto ts = mcp::all_tool_definitions(cfg, g_tool_timeout.load(), errors);
+    for (const auto& e : errors) push_line("MCP: " + e, 33);
+    for (auto& d : ts) defs.push_back(d);
+}
+
+// The configured MCP server a tool call belongs to ("<server>_<tool>" naming),
+// or false for built-in / llama.cpp-server tools.
+static bool mcp_server_for_tool(const std::string& tool, mcp::Server& out) {
+    mcp::Config cfg = mcp_config();
+    for (const auto& s : cfg.servers) {
+        if (tool.size() > s.name.size() + 1 &&
+            tool.compare(0, s.name.size() + 1, s.name + "_") == 0) {
+            out = s;
+            return true;
+        }
+    }
+    return false;
+}
+
 // Interactive tool-call prompt (/tools <server> <tool>): the UI thread asks
 // for one value per tool parameter, then executes the tool via POST /tools.
 // Only touched by the UI thread (apply_event / submit / handle_keys); an aux
@@ -1226,6 +1358,7 @@ static bool fetch_server_info(ServerInfo& si, std::string& err) {
     }
 
     // fetch tools from the server (GET /tools) and adopt them as OpenAI definitions
+    bool server_has_builtin = false;
     HttpResult t = http_request(url + "/tools", "GET", "", auth_headers(), g_http_timeout, is_aborted, kHttpJsonBodyCap);
     if (t.ok()) {
         try {
@@ -1233,14 +1366,34 @@ static bool fetch_server_info(ServerInfo& si, std::string& err) {
             if (tv.is_array()) {
                 for (const auto& e : tv.arr) {
                     const mj::Value* def = e.find("definition");
-                    if (def && def->is_object()) si.tools.push_back(*def);
+                    if (!def || !def->is_object()) continue;
+                    si.tools.push_back(*def);
+                    // A tool that belongs to no MCP server is a built-in of
+                    // the llama-server itself.
+                    bool is_mcp = false;
+                    if (const mj::Value* m = e.find("mcp_server")) {
+                        if (!m->as_string().empty()) is_mcp = true;
+                    }
+                    if (!is_mcp) {
+                        if (const mj::Value* ty = e.find("type")) {
+                            is_mcp = (ty->as_string() == "mcp");
+                        }
+                    }
+                    if (!is_mcp) server_has_builtin = true;
                 }
             }
         } catch (...) {}
     }
+    // No built-ins from the server (no /tools endpoint, or only MCP tools):
+    // llama-tui offers its own, run per call inside the docker container.
+    if (!server_has_builtin) {
+        for (auto& d : builtin_tools::definitions()) si.tools.push_back(d);
+    }
     // The client injects read_image into every tool list (like the client-side
     // skills): it is answered locally, no server support needed.
     if (!tools_have_name(si.tools, "read_image")) si.tools.push_back(make_read_image_tool());
+    // Plus the tools of the MCP servers from mcp.json (client-side MCP).
+    append_mcp_tools(si.tools);
     return true;
 }
 
@@ -1427,6 +1580,24 @@ static std::string call_tool(const std::string& url, const std::string& tool,
             }
         }
     }
+    if (!local_hit && builtin_tools::is_builtin(tool)) {
+        // A built-in tool offered by the client: runs per call inside the
+        // docker container (docker exec), never directly on the host.
+        std::string berr;
+        std::string r = builtin_tools::exec(tool, params, g_tool_timeout.load(), berr);
+        result = berr.empty() ? r : ("Error: " + berr);
+        local_hit = true;
+    }
+    mcp::Server mcp_srv;
+    if (!local_hit && mcp_server_for_tool(tool, mcp_srv)) {
+        // A tool of an MCP server from mcp.json: JSON-RPC to the server
+        // (stdio: fresh docker container per call; http: streamable HTTP).
+        std::string bare = tool.substr(mcp_srv.name.size() + 1);
+        std::string merr;
+        std::string r = mcp::call_tool(mcp_srv, bare, params, g_tool_timeout.load(), merr);
+        result = merr.empty() ? r : ("Tool call failed: " + merr);
+        local_hit = true;
+    }
     if (!local_hit) {
         mj::Value body = mj::mkObj();
         body["tool"] = mj::mkStr(tool);
@@ -1549,10 +1720,65 @@ static void job_tools(const std::string& server, const std::string& tool) {
         push_line("/tools failed: " + (r.error.empty() ? std::to_string(r.status) : r.error), 31);
         return;
     }
-    try {
-        mj::Value v = mj::parse(r.body);
-        if (!v.is_array() || v.arr.empty()) {
-            push_line("No tools from server (start llama-server with --tools).", 33);
+    {
+        // The server's tools (GET /tools) plus the tools of the MCP servers
+        // from mcp.json (client-side MCP, same "<server>_<tool>" naming).
+        std::vector<mj::Value> entries;
+        try {
+            mj::Value v = mj::parse(r.body);
+            if (v.is_array()) {
+                for (const auto& e : v.arr) {
+                    if (e.find("definition")) entries.push_back(e);
+                }
+            }
+        } catch (...) {}
+        mcp::Config cfg = mcp_config();
+        std::map<std::string, std::string> mcp_errs; // server -> list failure
+        for (const auto& s : cfg.servers) {
+            std::string err;
+            auto tools = mcp::list_tools(s, g_tool_timeout.load(), err);
+            if (!err.empty()) {
+                mcp_errs[s.name] = err;
+                push_line("MCP " + s.name + ": " + err, 33);
+                continue;
+            }
+            for (const auto& t : tools) {
+                std::string name = t.find("name") ? t.find("name")->as_string() : "";
+                if (name.empty()) continue;
+                mj::Value e = mj::mkObj();
+                e["tool"] = mj::mkStr(s.name + "_" + name);
+                e["type"] = mj::mkStr("mcp");
+                e["mcp_server"] = mj::mkStr(s.name);
+                mj::Value fn = mj::mkObj();
+                fn["name"] = mj::mkStr(s.name + "_" + name);
+                fn["description"] = t.find("description") ? *t.find("description") : mj::mkStr("");
+                fn["parameters"] = t.find("inputSchema") ? *t.find("inputSchema") : mj::mkObj();
+                mj::Value def = mj::mkObj();
+                def["type"] = mj::mkStr("function");
+                def["function"] = fn;
+                e["definition"] = def;
+                entries.push_back(e);
+            }
+        }
+        // Like fetch_server_info: when the server offers no built-in tools,
+        // the client's own built-ins join the list (docker-executed).
+        bool has_builtin_entry = false;
+        for (const auto& e : entries) {
+            if (mcp_server_of(e).empty()) { has_builtin_entry = true; break; }
+        }
+        if (!has_builtin_entry) {
+            for (const auto& d : builtin_tools::definitions()) {
+                std::string name = d.find("function") && d.find("function")->find("name")
+                                       ? d.find("function")->find("name")->as_string() : "";
+                mj::Value e = mj::mkObj();
+                e["tool"] = mj::mkStr(name);
+                e["type"] = mj::mkStr("builtin");
+                e["definition"] = d;
+                entries.push_back(e);
+            }
+        }
+        if (entries.empty()) {
+            push_line("No tools (start llama-server with --tools, or configure mcp.json).", 33);
             return;
         }
 
@@ -1561,7 +1787,7 @@ static void job_tools(const std::string& server, const std::string& tool) {
         // to no MCP server are collected under "built-in".
         std::map<std::string, std::vector<const mj::Value*>> servers;
         std::vector<const mj::Value*> builtin;
-        for (const auto& e : v.arr) {
+        for (const auto& e : entries) {
             std::string ms = mcp_server_of(e);
             if (ms.empty()) builtin.push_back(&e);
             else servers[ms].push_back(&e);
@@ -1605,6 +1831,13 @@ static void job_tools(const std::string& server, const std::string& tool) {
             if (it != servers.end()) group = &it->second;
         }
         if (!group) {
+            // A configured server whose tool list failed (e.g. no docker
+            // container): show its error instead of "unknown".
+            auto err_it = mcp_errs.find(server);
+            if (err_it != mcp_errs.end()) {
+                push_line("MCP " + server + ": " + err_it->second, 31);
+                return;
+            }
             push_line("Unknown MCP server: " + server, 31);
             push_line("Available servers:", 33, true);
             for (const auto& g : servers) {
@@ -1690,8 +1923,70 @@ static void job_tools(const std::string& server, const std::string& tool) {
         }
         // Hand the schema to the UI thread, which asks for the values.
         push_event({"tool_prompt", mj::dump(pay)});
-    } catch (...) {
-        push_line("/tools: invalid JSON", 31);
+    }
+}
+
+// /mcp            -> the configured MCP servers (mcp.json) with type/target
+// /mcp <server>   -> list the tools of that server (live tools/list)
+// /mcp reload     -> reload mcp.json
+static void job_mcp(const std::string& arg) {
+    if (arg == "reload") {
+        load_mcp_config(true);
+        return;
+    }
+    mcp::Config cfg = mcp_config();
+    if (cfg.servers.empty()) {
+        push_line(cfg.error.empty() ? "No MCP servers configured (mcp.json)."
+                                    : "MCP: " + cfg.error, 33);
+        if (!cfg.path.empty()) push_line("  config: " + cfg.path, 90);
+        return;
+    }
+    if (arg.empty()) {
+        push_line("MCP servers (" + std::to_string(cfg.servers.size()) +
+                  "), config: " + cfg.path + ":", 33, true);
+        const std::string docker = mcp::docker_container();
+        for (const auto& s : cfg.servers) {
+            std::string target;
+            if (s.type == "stdio") {
+                target = docker.empty()
+                             ? "(needs LLAMA_TUI_MCP_DOCKER) " + s.command
+                             : "docker exec " + docker + ": " + s.command;
+            } else {
+                target = s.url;
+            }
+            push_line("  " + s.name + " (" + s.type + ")  -  " + target, 36);
+        }
+        push_line("/mcp <server> lists a server's tools · /mcp reload re-reads mcp.json", 90);
+        return;
+    }
+    const mcp::Server* s = mcp::find_server(cfg, arg);
+    if (!s) {
+        push_line("Unknown MCP server: " + arg, 31);
+        return;
+    }
+    // copy: the pointer dies with cfg at the end of this scope
+    mcp::Server srv = *s;
+    std::string err;
+    auto tools = mcp::list_tools(srv, g_tool_timeout.load(), err);
+    if (!err.empty()) {
+        push_line("MCP " + srv.name + ": " + err, 31);
+        return;
+    }
+    push_line(srv.name + " (" + tool_count_label(tools.size()) + "):", 33, true);
+    int tw, th;
+    get_size(tw, th);
+    const size_t w = (size_t)std::max(tw, 10);
+    for (const auto& t : tools) {
+        mj::Value e = mj::mkObj();
+        std::string name = srv.name + "_" + (t.find("name") ? t.find("name")->as_string() : "?");
+        e["tool"] = mj::mkStr(name);
+        e["type"] = mj::mkStr("mcp");
+        mj::Value fn = mj::mkObj();
+        fn["description"] = t.find("description") ? *t.find("description") : mj::mkStr("");
+        mj::Value def = mj::mkObj();
+        def["function"] = fn;
+        e["definition"] = def;
+        push_tool_entry(e, w);
     }
 }
 
@@ -2705,6 +3000,7 @@ struct HelpEntry {
 static const HelpEntry kHelpCommands[] = {
     {"/help",     "show help"},
     {"/tools",    "list MCP servers; /tools <server> <tool> calls a tool"},
+    {"/mcp",      "MCP servers from mcp.json: /mcp lists them, /mcp <server> their tools, /mcp reload re-reads"},
     {"/props",    "show props"},
     {"/connect",  "reconnect, optionally to a new URL: /connect http://host:port"},
     {"/set",      "override a setting at runtime: /set MAX_TOOL_ROUNDS=123"},
@@ -2714,7 +3010,7 @@ static const HelpEntry kHelpCommands[] = {
     {"/save",     "save the chat to chats/<date>/ as .md + resumable .json state (/save X: last X messages, /save X code: last X code blocks)"},
     {"/compact",  "compact the history now (/compact <focus>: with COMPACT=1 the summary focuses on <focus>)"},
     {"/load",     "resume a session: /load <path to a chat .json or .md export> (also: --load at startup)"},
-    {"/clear",    "delete chat history, queue and screen"},
+    {"/clear",    "delete chat history, queue and screen; re-load .env, mcp.json and CLAUDE.md/AGENTS.md like a fresh start"},
     {"/quit",     "exit the app"},
     {"//text",    "send a message that starts with a slash (\"/text\")"},
 };
@@ -3261,9 +3557,13 @@ static void run_command(const std::string& cmd) {
         {
             std::lock_guard<std::mutex> l(g_msg_mtx);
             g_messages.clear();
-            // keep the project context (CLAUDE.md/AGENTS.md) across /clear
-            if (!g_context_text.empty()) g_messages.push_back(make_system(g_context_text));
         }
+        // Reinstate everything a fresh start would load: .env files, the MCP
+        // servers (mcp.json) and the project context (CLAUDE.md/AGENTS.md -
+        // load_context_files re-reads them and re-inserts the system message).
+        load_dotenv_files();
+        load_mcp_config(true);
+        load_context_files();
         g_pending_images.clear();
         g_img_sel.active = false;
         g_input.clear();
@@ -3435,6 +3735,11 @@ static void run_command(const std::string& cmd) {
             return;
         }
         run_aux_command([server, tool] { job_tools(server, tool); });
+        return;
+    }
+    if (cmd == "/mcp" || cmd.compare(0, 5, "/mcp ") == 0) {
+        std::string arg = (cmd.size() > 5) ? trim_ws(cmd.substr(5)) : std::string();
+        run_aux_command([arg] { job_mcp(arg); });
         return;
     }
     if (cmd == "/img" || cmd.compare(0, 5, "/img ") == 0) {
@@ -4038,6 +4343,15 @@ static void print_usage() {
         "                             CLAUDE.md + AGENTS.md (/dev/null disables it)\n"
         "  LLAMA_TUI_COMPACT=         1 = LLM-summarized compaction (the dropped\n"
         "                             messages are summarized first, default 0 = simple)\n"
+        "  LLAMA_TUI_MCP_CONFIG=      path to an additional MCP server config (merged\n"
+        "                             after ~/.config/llama-tui/mcp.json and\n"
+        "                             ./mcp.json; later files override earlier ones)\n"
+        "  .env                       KEY=VALUE files for LLAMA_TUI_* settings, loaded\n"
+        "                             from ~/.config/llama-tui/.env and ./.env (real\n"
+        "                             environment variables win)\n"
+        "  LLAMA_TUI_MCP_DOCKER=      docker container the stdio MCP servers run in\n"
+        "                             (required for stdio servers; per call:\n"
+        "                             docker exec -i <container> ...)\n"
         "\n"
         "  All of these can be changed while running with /set NAME=value\n"
         "  (NAME without the LLAMA_TUI_ prefix), e.g. /set MAX_TOOL_ROUNDS=1000\n"
@@ -4227,6 +4541,16 @@ int main(int argc, char** argv) {
     }
     if (const char* k = std::getenv("LLAMA_TUI_API_KEY")) g_api_key = k;
     g_compact_mode = (env_long("LLAMA_TUI_COMPACT", 0) != 0) ? 1 : 0;
+
+    // .env files (user home, then the project directory) before anything
+    // reads the environment; LLAMA_TUI_MCP_DOCKER is the one global docker
+    // setting and required for stdio servers, which run per call via
+    // `docker exec -i <container> ...`.
+    load_dotenv_files();
+    if (const char* d = std::getenv("LLAMA_TUI_MCP_DOCKER")) {
+        mcp::set_docker_container(d);
+    }
+    load_mcp_config(true);
 
     bool have_url_arg = false;
     std::string headless_prompt;   // -p PROMPT

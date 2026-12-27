@@ -25,8 +25,8 @@ LIB_HDR := src/http.hpp src/json.hpp
 CURL_LIBS := -Wl,--start-group $(wildcard .deps/lib/*.a) -Wl,--end-group
 CURL_INC  := -I.deps/x/usr/include
 
-# llama-tui: chat client
-TUI_SRC := src/main.cpp
+# llama-tui: chat client (mcp.cpp: the mcp.json MCP client)
+TUI_SRC := src/main.cpp src/mcp.cpp
 # llama-stats: read-only dashboard (uses the shared http/json libs)
 STATS_SRC := src/stats_main.cpp src/prom.cpp src/stats.cpp src/render.cpp src/tui.cpp
 STATS_HDR := src/prom.hpp src/stats.hpp src/render.hpp src/tui.hpp

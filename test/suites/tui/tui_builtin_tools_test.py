@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Test for the client's own built-in tools.
+
+When the llama-server offers no built-ins via /tools (mock returns []),
+llama-tui offers read_file, write_file, edit_file, exec_shell_command,
+file_glob_search, grep_search and get_info itself - executed per call via
+`docker exec -i <LLAMA_TUI_MCP_DOCKER container> sh -c ...` (tested here
+with a fake docker on PATH that just execs the command, so the file tools
+operate on the test's working directory).
+"""
+import json
+import os
+import stat
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.abspath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..")))
+
+from framework import Checks, Server, TuiApp
+
+COLS, ROWS = 100, 30
+
+FAKE_DOCKER = """#!/bin/sh
+# Minimal docker stand-in: docker exec -i <container> cmd args...
+shift            # docker
+shift            # exec
+[ "$1" = "-i" ] && shift
+shift            # container name
+exec "$@"
+"""
+
+
+def main() -> int:
+    checks = Checks()
+    with Server("notools_server.py") as llama_url:
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = os.path.join(tmp, "bin")
+            os.makedirs(bindir, exist_ok=True)
+            docker = os.path.join(bindir, "docker")
+            with open(docker, "w") as f:
+                f.write(FAKE_DOCKER)
+            os.chmod(docker, os.stat(docker).st_mode | stat.S_IXUSR |
+                     stat.S_IXGRP | stat.S_IXOTH)
+            with open(os.path.join(tmp, "a.txt"), "w") as f:
+                f.write("hello world\nfoo bar baz\n")
+            with open(os.path.join(tmp, "b.txt"), "w") as f:
+                f.write("nothing here\n")
+
+            env = {"PATH": bindir + os.pathsep + os.environ["PATH"],
+                   "LLAMA_TUI_MCP_DOCKER": "sandbox"}
+            with TuiApp("llama-tui-dynamic", url=llama_url, cols=COLS,
+                        rows=ROWS, env=env, cwd=tmp) as tui:
+                tui.pump(2.5)
+
+                tui.send_line("/tools")
+                tui.pump(1.5)
+                tui.send_line("/tools built-in exec_shell_command")
+                tui.pump(1.0)
+                tui.send_line("echo builtin-works")
+                tui.pump(0.8)
+                tui.send("\n")          # skip the optional timeout param
+                tui.pump(1.5)
+                tui.send_line("/tools built-in read_file")
+                tui.pump(1.0)
+                tui.send_line("a.txt")
+                tui.pump(0.8)
+                tui.send("\n")          # start_line (optional)
+                tui.pump(0.8)
+                tui.send("\n")          # end_line (optional)
+                tui.pump(1.5)
+                tui.send_line("/tools built-in file_glob_search")
+                tui.pump(1.0)
+                tui.send_line("*.txt")
+                tui.pump(0.8)
+                tui.send("\n")          # path (optional)
+                tui.pump(0.8)
+                tui.send("\n")          # max_depth (optional)
+                tui.pump(1.5)
+                tui.send_line("/tools built-in grep_search")
+                tui.pump(1.0)
+                tui.send_line("foo")
+                tui.pump(0.8)
+                tui.send("\n")          # path
+                tui.pump(0.8)
+                tui.send("\n")          # include
+                tui.pump(0.8)
+                tui.send("\n")          # ignore_case
+                tui.pump(1.5)
+                tui.send_line("/tools built-in write_file")
+                tui.pump(1.0)
+                tui.send_line("c.txt")
+                tui.pump(0.8)
+                tui.send_line("written content")
+                tui.pump(1.5)
+                tui.send_line("/tools built-in edit_file")
+                tui.pump(1.0)
+                tui.send_line("c.txt")
+                tui.pump(0.8)
+                tui.send_line("written")
+                tui.pump(0.8)
+                tui.send_line("edited")
+                tui.pump(1.5)
+                # edit_file miss: old_text not found -> file untouched
+                tui.send_line("/tools built-in edit_file")
+                tui.pump(1.0)
+                tui.send_line("c.txt")
+                tui.pump(0.8)
+                tui.send_line("not-there")
+                tui.pump(0.8)
+                tui.send_line("x")
+                tui.pump(1.5)
+                # write_file into a missing directory -> loud failure
+                tui.send_line("/tools built-in write_file")
+                tui.pump(1.0)
+                tui.send_line("nodir/x.txt")
+                tui.pump(0.8)
+                tui.send_line("data")
+                tui.pump(1.5)
+                # glob into a missing directory -> loud failure, not "(no matches)"
+                tui.send_line("/tools built-in file_glob_search")
+                tui.pump(1.0)
+                tui.send_line("*.txt")
+                tui.pump(0.8)
+                tui.send_line("nodir")
+                tui.pump(0.8)
+                tui.send("\n")
+                tui.pump(1.5)
+                tui.send_line("/tools built-in get_info")
+                tui.pump(1.5)
+
+            text = tui.text
+            checks.expect_in("built-ins listed", "read_file [builtin]", text)
+            checks.expect_in("built-ins: exec listed", "exec_shell_command [builtin]", text)
+            checks.expect_in("built-ins: grep listed", "grep_search [builtin]", text)
+            checks.expect_in("built-ins: get_info listed", "get_info [builtin]", text)
+            checks.expect_in("built-ins count (7 + read_image)",
+                             "built-in (8 tools)", text)
+            checks.expect_in("exec: command asked", "command (string, required)", text)
+            checks.expect_in("exec: optional timeout asked", "timeout (integer, optional)", text)
+            checks.expect_in("exec: result", "builtin-works", text)
+            checks.expect_in("read_file: result", "hello world", text)
+            checks.expect_in("glob: results", "a.txt", text)
+            checks.expect_in("glob: second file", "b.txt", text)
+            checks.expect_in("grep: match with line number", "a.txt:2:foo bar baz", text)
+            checks.expect_in("write_file: result", "wrote 15 bytes to c.txt", text)
+            checks.expect_in("edit_file: result", "replaced 1 occurrence(s) in c.txt", text)
+            checks.expect_in("get_info: cwd shown", "container cwd:", text)
+            # the files really changed (fake docker runs on the host fs here)
+            with open(os.path.join(tmp, "c.txt")) as f:
+                checks.check("edit_file: file content", f.read() == "edited content")
+            checks.expect_in("edit_file miss: reported", "old_text not found in c.txt", text)
+            checks.expect_in("write_file bad dir: loud failure", "write failed", text)
+            checks.expect_in("glob bad dir: loud failure", "search failed", text)
+            checks.expect_not_in("glob bad dir: not silent", "(no matches)", text)
+    return checks.summary()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

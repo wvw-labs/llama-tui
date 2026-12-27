@@ -21,7 +21,26 @@ struct HttpResult {
     long status = 0;
     std::string body;
     std::string error;
+    // Response headers (name as sent, value trimmed). Empty on connection
+    // errors; used e.g. by the MCP client to pick up Mcp-Session-Id.
+    HttpHeaderList headers;
     bool ok() const { return error.empty() && status >= 200 && status < 300; }
+    // Value of a response header (case-insensitive), "" when absent.
+    std::string header(const std::string& name) const {
+        for (const auto& h : headers) {
+            if (h.name.size() == name.size()) {
+                bool eq = true;
+                for (size_t i = 0; i < name.size(); i++) {
+                    char a = h.name[i], b = name[i];
+                    if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+                    if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+                    if (a != b) { eq = false; break; }
+                }
+                if (eq) return h.value;
+            }
+        }
+        return {};
+    }
 };
 
 using HttpAbortFn = std::function<bool()>;
@@ -65,7 +84,9 @@ HttpResult http_request(const std::string& url, const std::string& method,
                         const HttpAbortFn& aborted = nullptr,
                         size_t max_body_bytes = 0);
 
-// SSE streaming (POST). on_event is called for every "data:" payload.
+// SSE streaming. method "POST" (default) sends `body`; "GET" opens the
+// stream with a plain GET (used e.g. by the MCP SSE transport). on_event is
+// called for every "data:" payload.
 // aborted() is polled regularly; if it returns true, streaming stops.
 // There is one overall deadline (30 min) covering waiting for the response
 // headers (the server may delay them while processing a long prompt) and the
@@ -79,4 +100,4 @@ bool http_sse(const std::string& url, const std::string& body,
               const HttpHeaderList& extra_headers,
               const HttpAbortFn& aborted,
               const std::function<void(const std::string&)>& on_event,
-              std::string& err, long& status);
+              std::string& err, long& status, const std::string& method = "POST");

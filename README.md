@@ -123,6 +123,28 @@ with `make screenshots-live` / `python3 test/tools/capture_screenshots.py
   <tool>` calls a tool directly – the client asks for one value per parameter
   (values are parsed as JSON when possible, otherwise taken as strings;
   `CTRL+C` cancels).
+- **Built-in tools without a `/tools` endpoint**: when the llama-server
+  offers no built-in tools (no `/tools` endpoint, or only MCP tools),
+  llama-tui provides its own – `read_file`, `write_file`, `edit_file`,
+  `exec_shell_command`, `file_glob_search`, `grep_search`, `get_info` –
+  executed per call inside the `LLAMA_TUI_MCP_DOCKER` container (`docker
+  exec -i <container> sh -c …`; `write_file`/`edit_file` pipe their content
+  through stdin and write **atomically** – temp file + `mv`, so a dying
+  write cannot truncate or corrupt the target). `file_glob_search` searches
+  recursively under its `path` parameter (default: the container's cwd).
+  Like the MCP stdio servers they never run directly on the host; the only
+  locally answered tool remains the injected `read_image`.
+- **Client-side MCP servers (`mcp.json`)**: besides the MCP servers of the
+  llama.cpp server, llama-tui speaks MCP itself: servers are configured in an
+  `mcp.json` (Claude-Desktop style, see
+  [MCP servers](#mcp-servers-mcpjson)), their tools join every tool list as
+  `<server>_<tool>` and are called by the model like any other tool.
+  `http` servers use the streamable-HTTP transport (or SSE when the URL ends
+  in `/sse`); `stdio` servers run **per call in a fresh process inside an
+  already-running Docker container** (`docker exec -i <container> …`,
+  container via the one global `LLAMA_TUI_MCP_DOCKER`, required). `/mcp` shows
+  the configured servers, `/mcp <server>` lists a server's tools live, `/mcp
+  reload` re-reads the file.
 - **Live performance stats** (own thread, bottom bar):
   - while generating: the *current* tokens/s over a sliding ~1 s window
     (`live: …`) – it tracks the present speed, so it does not creep up when
@@ -266,6 +288,63 @@ git diff | ./llama-tui -p "Review this diff and fix any bugs using edit_file"
 | `LLAMA_TUI_DEBUG_REQUESTS`  | –       | append every chat request (JSON per line) to this file |
 | `LLAMA_TUI_CONTEXT_FILE`    | –       | load this file as project context instead of `CLAUDE.md` + `AGENTS.md` (`/dev/null` disables it) |
 | `LLAMA_TUI_COMPACT`         | `0`     | `1` = LLM-summarized compaction (the dropped messages are summarized first and kept as a system message) |
+| `LLAMA_TUI_MCP_CONFIG`      | –       | additional MCP server config, merged last (after `~/.config/llama-tui/mcp.json` and `./mcp.json`; later files override earlier ones) |
+| `.env` files                | –       | `KEY=VALUE` files for the `LLAMA_TUI_*` settings, loaded from `~/.config/llama-tui/.env` and `./.env` (project overrides home; real environment variables win) |
+| `LLAMA_TUI_MCP_DOCKER`      | –       | docker container the stdio MCP servers run in (required for stdio; per call `docker exec -i <container> …`) |
+
+### MCP servers (mcp.json)
+
+llama-tui acts as an MCP client for the servers listed in `mcp.json` files.
+All sources are loaded and **merged**, in this order (later ones complement
+the earlier ones; a server defined in several files is taken from the latest,
+with a warning on screen):
+
+1. `~/.config/llama-tui/mcp.json` – user home
+2. `./mcp.json` (or `./.mcp.json`) – project directory
+3. `LLAMA_TUI_MCP_CONFIG=<path>` – explicit override
+
+Their tools are merged into the tool lists
+(`<server>_<tool>` naming, like llama.cpp's own MCP servers) and are available
+to the model and to `/tools <server> <tool>`:
+
+```json
+{
+  "mcpServers": {
+    "fetch": {
+      "command": "python",
+      "args": ["-m", "mcp_server_fetch"],
+      "env": {"HTTP_PROXY": "http://proxy:3128"}
+    },
+    "lightpanda": {
+      "type": "http",
+      "url": "http://127.0.0.1:9222/mcp",
+      "headers": {"Authorization": "Bearer …"}
+    },
+    "old-sse": {
+      "url": "http://127.0.0.1:9300/sse"
+    }
+  }
+}
+```
+
+- `type` may be omitted: an entry with `url` is a remote server – streamable
+  HTTP (`http`), or SSE transport (`sse`) when the type says so or the URL
+  ends in `/sse` (the emergent standard, e.g. FastMCP); one with `command`
+  is `stdio`.
+- **stdio**: always via the one global docker setting
+  `LLAMA_TUI_MCP_DOCKER=<container>` (required for stdio servers): every call
+  – and the tool list at connect time – runs
+  `docker exec -i <container> [-e K=V …] <command> <args…>`: a fresh process
+  per call inside the already-running container. Without the env var the
+  stdio servers refuse to run – llama-tui never executes them directly on
+  the host (the only locally answered tool is the built-in `read_image`).
+- **http**: streamable HTTP (JSON-RPC over POST, `application/json` or SSE
+  answers; `Mcp-Session-Id` is handled).
+- **sse**: the HTTP+SSE transport (GET the URL as an event stream, the first
+  event names the message endpoint, requests are POSTed there, responses
+  arrive on the stream).
+- Every call is a fresh MCP session (`initialize` → `notifications/initialized`
+  → request), so stdio servers need nothing persistent.
 
 The server must be started with `--jinja` (for tool calls) and optionally
 `--tools all`, e.g.:
@@ -292,6 +371,7 @@ llama-server -m model.gguf --jinja --tools all
 | `/tools`             | list built-in tools, then the MCP servers with their tool counts |
 | `/tools <server>`    | list all tools of that MCP server             |
 | `/tools <server> <tool>` | call a tool directly; the client asks for the parameter values |
+| `/mcp`             | list the MCP servers from `mcp.json` (`/mcp <server>` lists a server's tools, `/mcp reload` re-reads the file) |
 | `/props`             | show server properties                        |
 | `/connect`           | (re)connect to the llama.cpp server           |
 | `/connect <url>`     | (re)connect to a different server, e.g. `/connect http://host:8080` (a bare `host:port` gets `http://` prepended) |
@@ -303,7 +383,7 @@ llama-server -m model.gguf --jinja --tools all
 | `/load <path>`       | resume a session: load a `/save` `.json` state file or a markdown chat export |
 | `/set`               | list the current settings                     |
 | `/set NAME=value`    | change a setting at runtime: `URL`, `API_KEY`, `HTTP_TIMEOUT`, `TOOL_TIMEOUT`, `MAX_TOOL_ROUNDS`, `CONNECT_TIMEOUT`, `SSE_TIMEOUT`, `SCROLLBACK`, `LOOP_REPEAT`, `LOOP_NUDGE`, `CA_BUNDLE`, `INSECURE`, `COMPACT` (case-insensitive, optional `LLAMA_TUI_` prefix; `URL` reconnects, `/set API_KEY=` stays out of the input history) |
-| `/clear`             | delete chat history, `/run` queue and screen  |
+| `/clear`             | delete chat history, `/run` queue and screen; re-load `.env`, `mcp.json` and `CLAUDE.md`/`AGENTS.md` like a fresh start |
 | `/quit` `/q` `/exit` | exit the app                                  |
 
 ## Tests
@@ -375,6 +455,8 @@ LLAMA_LIVE_URL=http://myhost:8080 make test
 | `suites/tui/tui_tools_format_test.py` | `/tools` output: descriptions cut to 2 lines, ellipsised, no dangling dash |
 | `suites/tui/tui_tools_call_test.py` | `/tools` grouping (servers → tools) and direct tool calls with parameter prompts |
 | `suites/tui/tui_tools_legacy_test.py` | `/tools` on older llama.cpp builds without the `mcp_server` field (servers derived from `<server>_<tool>` names) |
+| `suites/tui/tui_mcp_test.py` | client-side MCP via `mcp.json`: http (streamable HTTP, incl. `isError` results), sse (HTTP+SSE transport, type inferred from the `/sse` URL and explicit `"type": "sse"`), stdio servers (per-call `docker exec` in the `LLAMA_TUI_MCP_DOCKER` container with a fake docker – incl. `-e` env passthrough – and the refusal without it), invalid configs (parse error, missing `mcpServers`, stdio without `command`, http without `url`, unknown type), the config merge (home + project + `LLAMA_TUI_MCP_CONFIG`, later files override duplicates with a warning, `./.mcp.json` accepted), `./.env` feeding `LLAMA_TUI_MCP_DOCKER`, `/clear` reinstating the servers, tool lists merged into `/tools`, direct calls, `/mcp`, `/mcp reload` |
+| `suites/tui/tui_builtin_tools_test.py` | the client's own built-ins when the server offers none: `read_file`/`write_file`/`edit_file`/`exec_shell_command`/`file_glob_search`/`grep_search`/`get_info`, all executed via `docker exec` in the container |
 | `suites/tui/tui_skills_test.py` | client-side skills: `.claude/skills` merge into list result, read from disk first, server fallback |
 | `suites/tui/tui_img_test.py` | `/img`: selector, directory navigation, direct path, `/img clear`, `read_image` tool with multimodal result, webp/downscale transcoding - including the real photos `test/data/slash.jpeg` (JPEG as-is) and `test/data/linus.webp` (WebP → png 2000x1267) |
 | `suites/tui/tui_idle_silence_test.py` | idle rewrites no screen rows (selection-safe); busy streams do |
