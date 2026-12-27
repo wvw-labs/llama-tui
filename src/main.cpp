@@ -174,6 +174,10 @@ static std::atomic<int> g_max_tool_rounds{300};    // tool-call rounds per chat 
 //     (rejected before the container is spawned)
 static std::atomic<long> g_tool_read_kb{128};
 static std::atomic<long> g_tool_write_kb{128};
+// Own cap for images (read_image tool and /img attachments), much larger
+// than the text caps: LLAMA_TUI_IMAGE_KB / /set IMAGE_KB (default 8192 KB,
+// 0 = unlimited).
+static std::atomic<long> g_image_kb{8192};
 static std::atomic<long> g_loop_repeat{4};         // thinking-loop guard: same reasoning unit
                                                    // this often in the window -> cut off (0 = off)
 // Nudge message sent to the model when the loop guard cuts off looping
@@ -795,7 +799,14 @@ static bool img_attach(const std::string& path) {
         add_line(err + ": " + path, 31);
         return false;
     }
-    g_pending_images.push_back({path, "data:" + mime + ";base64," + base64_encode(data)});
+    std::string data_url = "data:" + mime + ";base64," + base64_encode(data);
+    long cap_kb = g_image_kb.load();
+    if (cap_kb > 0 && (long)data_url.size() > cap_kb * 1024) {
+        add_line("Image too large: " + std::to_string(data_url.size() / 1024) +
+                 " KB > " + std::to_string(cap_kb) + " KB cap (IMAGE_KB): " + path, 31);
+        return false;
+    }
+    g_pending_images.push_back({path, data_url});
     add_line("Attached " + path + " (" + fmt_size(data.size()) + ") - sent with your next message. "
              "(/img clear drops it, /img again adds more).", 32);
     return true;
@@ -1575,14 +1586,14 @@ static std::string call_tool(const std::string& url, const std::string& tool,
                 result = "Error: " + err + ": " + path;
             } else {
                 std::string data_url = "data:" + mime + ";base64," + base64_encode(data);
-                // TOOL_READ_KB applies to the image too: the encoded data
-                // URL must fit the cap (images over 4 MP were already
-                // downscaled by img_load).
-                long cap_kb = g_tool_read_kb.load();
+                // The image cap (IMAGE_KB) applies here: the encoded data
+                // URL must fit (images over 4 MP were already downscaled by
+                // img_load).
+                long cap_kb = g_image_kb.load();
                 if (cap_kb > 0 && (long)data_url.size() > cap_kb * 1024) {
                     result = "Error: image too large: " +
                              std::to_string(data_url.size() / 1024) + " KB > " +
-                             std::to_string(cap_kb) + " KB cap (TOOL_READ_KB)";
+                             std::to_string(cap_kb) + " KB cap (IMAGE_KB)";
                 } else {
                     if (images) images->push_back(image_url_part(data_url));
                     result = "Loaded " + path + " (" + fmt_size(data.size()) +
@@ -3105,6 +3116,7 @@ static void show_settings() {
     add_line("  TOOL_TIMEOUT    = " + std::to_string(g_tool_timeout.load()) + " s", 36);
     add_line("  TOOL_READ_KB    = " + std::to_string(g_tool_read_kb.load()) + " KB", 36);
     add_line("  TOOL_WRITE_KB   = " + std::to_string(g_tool_write_kb.load()) + " KB", 36);
+    add_line("  IMAGE_KB        = " + std::to_string(g_image_kb.load()) + " KB", 36);
     add_line("  MAX_TOOL_ROUNDS = " + std::to_string(g_max_tool_rounds.load()), 36);
     add_line("  CONNECT_TIMEOUT = " + std::to_string(http_connect_timeout()) + " s", 36);
     add_line("  SSE_TIMEOUT     = " + std::to_string(http_sse_deadline()) + " s", 36);
@@ -3176,7 +3188,7 @@ static void handle_set(const std::string& arg) {
     }
 
     bool numeric = (name == "HTTP_TIMEOUT" || name == "TOOL_TIMEOUT" || name == "TOOL_READ_KB" ||
-                    name == "TOOL_WRITE_KB" || name == "MAX_TOOL_ROUNDS" ||
+                    name == "TOOL_WRITE_KB" || name == "IMAGE_KB" || name == "MAX_TOOL_ROUNDS" ||
                     name == "CONNECT_TIMEOUT" || name == "SSE_TIMEOUT" || name == "SCROLLBACK" ||
                     name == "LOOP_REPEAT" || name == "INSECURE" || name == "COMPACT");
     if (!numeric) { add_line("Unknown setting: " + name + " (see /help)", 31); return; }
@@ -3185,7 +3197,8 @@ static void handle_set(const std::string& arg) {
     // INSECURE and COMPACT accept 0/1.
     long min_val = (name == "SCROLLBACK" || name == "LOOP_REPEAT" ||
                     name == "INSECURE" || name == "COMPACT" ||
-                    name == "TOOL_READ_KB" || name == "TOOL_WRITE_KB") ? 0 : 1;
+                    name == "TOOL_READ_KB" || name == "TOOL_WRITE_KB" ||
+                    name == "IMAGE_KB") ? 0 : 1;
     long n;
     if (!parse_set_long(value, n) || n < min_val) {
         add_line("Invalid value for " + name + ": '" + value + "' (expected a number >= " +
@@ -3196,6 +3209,7 @@ static void handle_set(const std::string& arg) {
     else if (name == "TOOL_TIMEOUT") g_tool_timeout = n;
     else if (name == "TOOL_READ_KB") g_tool_read_kb = n;
     else if (name == "TOOL_WRITE_KB") g_tool_write_kb = n;
+    else if (name == "IMAGE_KB") g_image_kb = n;
     else if (name == "MAX_TOOL_ROUNDS") g_max_tool_rounds = (int)std::min<long>(n, 1000000);
     else if (name == "CONNECT_TIMEOUT") http_set_connect_timeout(n);
     else if (name == "SSE_TIMEOUT") http_set_sse_deadline(n);
@@ -4386,6 +4400,8 @@ static void print_usage() {
         "                             and server tools (default 128, 0=unlimited)\n"
         "  LLAMA_TUI_TOOL_WRITE_KB=   max content size write_file accepts and\n"
         "                             edit_file's new_text (default 128, 0=unlimited)\n"
+        "  LLAMA_TUI_IMAGE_KB=        max image size for read_image and /img in KB\n"
+        "                             (default 8192, 0=unlimited)\n"
         "  LLAMA_TUI_MAX_TOOL_ROUNDS= tool rounds per chat turn (default 300)\n"
         "  LLAMA_TUI_CONNECT_TIMEOUT= TCP connect timeout in s (default 30)\n"
         "  LLAMA_TUI_SSE_TIMEOUT=     chat stream deadline in s (default 1800)\n"
@@ -4584,6 +4600,11 @@ int main(int argc, char** argv) {
         char* end = nullptr;
         long n = std::strtol(v, &end, 10);
         if (end != v && *end == '\0' && n >= 0) g_tool_write_kb = n;
+    }
+    if (const char* v = std::getenv("LLAMA_TUI_IMAGE_KB")) {
+        char* end = nullptr;
+        long n = std::strtol(v, &end, 10);
+        if (end != v && *end == '\0' && n >= 0) g_image_kb = n;
     }
     g_max_tool_rounds = (int)std::min<long>(env_long("LLAMA_TUI_MAX_TOOL_ROUNDS", 300), 1000000);
     http_set_connect_timeout(env_long("LLAMA_TUI_CONNECT_TIMEOUT", 30));

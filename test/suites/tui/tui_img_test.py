@@ -222,9 +222,9 @@ def main() -> int:
         total = sum(os.path.getsize(p) for p in bigs)
         checks.check("test images exceed 8 MB raw (base64 ~1.33x)", total > 6 * 1024 * 1024)
         with Server("bigimg_server.py") as url_big:
-            # TOOL_READ_KB=0: these images are deliberately >8 MB
+            # IMAGE_KB=0: these images are deliberately ~6 MB encoded
             with TuiApp("llama-tui-dynamic", url=url_big, cols=COLS, rows=ROWS,
-                        cwd=tmp, env={"LLAMA_TUI_TOOL_READ_KB": "0"}) as tui:
+                        cwd=tmp, env={"LLAMA_TUI_IMAGE_KB": "0"}) as tui:
                 tui.pump(1.0)
                 tui.send_line("read big1.png, big2.png and big3.png with read_image")
                 tui.pump(4.0)
@@ -240,17 +240,18 @@ def main() -> int:
         for p in bigs:
             os.unlink(p)
 
-    # --- TOOL_READ_KB applies to read_image: slash.jpeg (~150 KB encoded)
-    # exceeds the default 128 KB cap and is rejected. IMG_READ_PATH must be
-    # in the mock's environment, so it gets its own server instance.
+    # --- IMAGE_KB applies to read_image: slash.jpeg (~150 KB encoded)
+    # exceeds a 64 KB cap and is rejected. IMG_READ_PATH must be in the
+    # mock's environment, so it gets its own server instance.
     with Server("img_server.py", env={"IMG_READ_PATH": "slash.jpeg"}) as url_cap:
         with TuiApp("llama-tui-dynamic", url=url_cap, cols=COLS, rows=ROWS,
-                    cwd=tmp) as tui_cap:
+                    cwd=tmp, env={"LLAMA_TUI_IMAGE_KB": "64"}) as tui_cap:
             tui_cap.pump(1.0)
             tui_cap.send_line("what is this file")
             tui_cap.pump(2.5)
     checks.expect_in("read_image KB cap rejects big image",
                      "image too large", tui_cap.text)
+    checks.expect_in("read_image KB cap names IMAGE_KB", "IMAGE_KB", tui_cap.text)
 
     # --- at most 8 images ride along with one message
     smalls = []
