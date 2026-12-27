@@ -166,10 +166,14 @@ static void drain_wake_pipe() {
 static std::atomic<long> g_http_timeout{10};      // info fetches: /props, /v1/models, /tools (10 s)
 static std::atomic<long> g_tool_timeout{120};     // tool execution via POST /tools (120 s)
 static std::atomic<int> g_max_tool_rounds{300};    // tool-call rounds per chat turn (300)
-// Cap for a tool result in KB (LLAMA_TUI_TOOL_OUTPUT_KB / /set
-// TOOL_OUTPUT_KB; 0 = unlimited). Applies to every tool - built-ins, MCP
-// servers and the llama-server's own tools alike.
-static std::atomic<long> g_tool_output_kb{128};
+// Caps in KB (0 = unlimited), changeable via LLAMA_TUI_TOOL_READ_KB /
+// LLAMA_TUI_TOOL_WRITE_KB and /set TOOL_READ_KB / TOOL_WRITE_KB:
+//   - READ: every tool result - read_file, grep_search, exec_shell_command
+//     output, MCP and llama-server tools alike (capped in call_tool)
+//   - WRITE: the content write_file accepts and edit_file's new_text
+//     (rejected before the container is spawned)
+static std::atomic<long> g_tool_read_kb{128};
+static std::atomic<long> g_tool_write_kb{128};
 static std::atomic<long> g_loop_repeat{4};         // thinking-loop guard: same reasoning unit
                                                    // this often in the window -> cut off (0 = off)
 // Nudge message sent to the model when the loop guard cuts off looping
@@ -1590,9 +1594,9 @@ static std::string call_tool(const std::string& url, const std::string& tool,
         // TOOL_OUTPUT_KB cap also limits the content write_file/edit_file
         // accept (rejected before anything is spawned).
         std::string berr;
-        long cap_kb = g_tool_output_kb.load();
+        long wkb = g_tool_write_kb.load();
         std::string r = builtin_tools::exec(tool, params, g_tool_timeout.load(),
-                                            cap_kb > 0 ? (size_t)cap_kb * 1024 : 0, berr);
+                                            wkb > 0 ? (size_t)wkb * 1024 : 0, berr);
         result = berr.empty() ? r : ("Error: " + berr);
         local_hit = true;
     }
@@ -1637,7 +1641,7 @@ static std::string call_tool(const std::string& url, const std::string& tool,
         }
     }
     // Cap the result every tool may return (built-ins, MCP, server tools).
-    long cap_kb = g_tool_output_kb.load();
+    long cap_kb = g_tool_read_kb.load();
     if (cap_kb > 0 && (long)result.size() > cap_kb * 1024) {
         result = utf8_truncate(result, (size_t)(cap_kb * 1024)) +
                  " ... (truncated to " + std::to_string(cap_kb) + " KB)";
@@ -3071,7 +3075,8 @@ static void show_settings() {
     }
     add_line("  HTTP_TIMEOUT    = " + std::to_string(g_http_timeout.load()) + " s", 36);
     add_line("  TOOL_TIMEOUT    = " + std::to_string(g_tool_timeout.load()) + " s", 36);
-    add_line("  TOOL_OUTPUT_KB  = " + std::to_string(g_tool_output_kb.load()) + " KB", 36);
+    add_line("  TOOL_READ_KB    = " + std::to_string(g_tool_read_kb.load()) + " KB", 36);
+    add_line("  TOOL_WRITE_KB   = " + std::to_string(g_tool_write_kb.load()) + " KB", 36);
     add_line("  MAX_TOOL_ROUNDS = " + std::to_string(g_max_tool_rounds.load()), 36);
     add_line("  CONNECT_TIMEOUT = " + std::to_string(http_connect_timeout()) + " s", 36);
     add_line("  SSE_TIMEOUT     = " + std::to_string(http_sse_deadline()) + " s", 36);
@@ -3142,7 +3147,8 @@ static void handle_set(const std::string& arg) {
         return;
     }
 
-    bool numeric = (name == "HTTP_TIMEOUT" || name == "TOOL_TIMEOUT" || name == "TOOL_OUTPUT_KB" || name == "MAX_TOOL_ROUNDS" ||
+    bool numeric = (name == "HTTP_TIMEOUT" || name == "TOOL_TIMEOUT" || name == "TOOL_READ_KB" ||
+                    name == "TOOL_WRITE_KB" || name == "MAX_TOOL_ROUNDS" ||
                     name == "CONNECT_TIMEOUT" || name == "SSE_TIMEOUT" || name == "SCROLLBACK" ||
                     name == "LOOP_REPEAT" || name == "INSECURE" || name == "COMPACT");
     if (!numeric) { add_line("Unknown setting: " + name + " (see /help)", 31); return; }
@@ -3151,7 +3157,7 @@ static void handle_set(const std::string& arg) {
     // INSECURE and COMPACT accept 0/1.
     long min_val = (name == "SCROLLBACK" || name == "LOOP_REPEAT" ||
                     name == "INSECURE" || name == "COMPACT" ||
-                    name == "TOOL_OUTPUT_KB") ? 0 : 1;
+                    name == "TOOL_READ_KB" || name == "TOOL_WRITE_KB") ? 0 : 1;
     long n;
     if (!parse_set_long(value, n) || n < min_val) {
         add_line("Invalid value for " + name + ": '" + value + "' (expected a number >= " +
@@ -3160,7 +3166,8 @@ static void handle_set(const std::string& arg) {
     }
     if (name == "HTTP_TIMEOUT") g_http_timeout = n;
     else if (name == "TOOL_TIMEOUT") g_tool_timeout = n;
-    else if (name == "TOOL_OUTPUT_KB") g_tool_output_kb = n;
+    else if (name == "TOOL_READ_KB") g_tool_read_kb = n;
+    else if (name == "TOOL_WRITE_KB") g_tool_write_kb = n;
     else if (name == "MAX_TOOL_ROUNDS") g_max_tool_rounds = (int)std::min<long>(n, 1000000);
     else if (name == "CONNECT_TIMEOUT") http_set_connect_timeout(n);
     else if (name == "SSE_TIMEOUT") http_set_sse_deadline(n);
@@ -4346,7 +4353,11 @@ static void print_usage() {
         "  LLAMA_TUI_API_KEY=         API-Key if needed\n"
         "  LLAMA_TUI_HTTP_TIMEOUT=    info fetch timeout in s (default 10)\n"
         "  LLAMA_TUI_TOOL_TIMEOUT=    tool execution timeout in s (default 120)\n"
-        "  LLAMA_TUI_TOOL_OUTPUT_KB=  max tool result size in KB (default 128, 0=unlimited)\n"
+        "  LLAMA_TUI_TOOL_READ_KB=    max size of a tool result in KB - read_file,\n"
+        "                             grep_search, exec_shell_command output, MCP\n"
+        "                             and server tools (default 128, 0=unlimited)\n"
+        "  LLAMA_TUI_TOOL_WRITE_KB=   max content size write_file accepts and\n"
+        "                             edit_file's new_text (default 128, 0=unlimited)\n"
         "  LLAMA_TUI_MAX_TOOL_ROUNDS= tool rounds per chat turn (default 300)\n"
         "  LLAMA_TUI_CONNECT_TIMEOUT= TCP connect timeout in s (default 30)\n"
         "  LLAMA_TUI_SSE_TIMEOUT=     chat stream deadline in s (default 1800)\n"
@@ -4534,7 +4545,8 @@ int main(int argc, char** argv) {
     //   LLAMA_TUI_LOOP_NUDGE=        message sent to the model when the loop guard trips
     g_http_timeout = env_long("LLAMA_TUI_HTTP_TIMEOUT", 10);
     g_tool_timeout = env_long("LLAMA_TUI_TOOL_TIMEOUT", 120);
-    g_tool_output_kb = env_long("LLAMA_TUI_TOOL_OUTPUT_KB", 128);
+    g_tool_read_kb = env_long("LLAMA_TUI_TOOL_READ_KB", 128);
+    g_tool_write_kb = env_long("LLAMA_TUI_TOOL_WRITE_KB", 128);
     g_max_tool_rounds = (int)std::min<long>(env_long("LLAMA_TUI_MAX_TOOL_ROUNDS", 300), 1000000);
     http_set_connect_timeout(env_long("LLAMA_TUI_CONNECT_TIMEOUT", 30));
     http_set_sse_deadline(env_long("LLAMA_TUI_SSE_TIMEOUT", 1800));
