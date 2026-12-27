@@ -27,6 +27,9 @@ CURL_INC  := -I.deps/x/usr/include
 
 # llama-tui: chat client (mcp.cpp: the mcp.json MCP client)
 TUI_SRC := src/main.cpp src/mcp.cpp
+# Headers the TUI binary depends on (make would otherwise not rebuild on
+# header-only changes).
+TUI_HDR := src/builtin_tools.hpp src/mcp.hpp src/skills.hpp src/sanitize.hpp
 # llama-stats: read-only dashboard (uses the shared http/json libs)
 STATS_SRC := src/stats_main.cpp src/prom.cpp src/stats.cpp src/render.cpp src/tui.cpp
 STATS_HDR := src/prom.hpp src/stats.hpp src/render.hpp src/tui.hpp
@@ -52,7 +55,7 @@ STATIC_FLAGS := -static-pie
 
 all: llama-tui llama-stats
 
-llama-tui: $(TUI_SRC) $(LIB_SRC) $(LIB_HDR)
+llama-tui: $(TUI_SRC) $(TUI_HDR) $(LIB_SRC) $(LIB_HDR)
 	$(CXX) $(CXXFLAGS) $(CURL_INC) $(HARDENING_CXX) $(STATIC_FLAGS) $(LDFLAGS) $(HARDENING_LD) -o $@ $(TUI_SRC) $(LIB_SRC) $(CURL_LIBS)
 
 # Standalone static binary for the dashboard; shares http/json with llama-tui.
@@ -66,7 +69,7 @@ release: all
 # Dynamically linked builds (development/debugging, or glibc systems).
 # Each has its own output name so it never shadows the static binary in make's
 # up-to-date check.
-llama-tui-dynamic: $(TUI_SRC) $(LIB_SRC) $(LIB_HDR)
+llama-tui-dynamic: $(TUI_SRC) $(TUI_HDR) $(LIB_SRC) $(LIB_HDR)
 	$(CXX) $(CXXFLAGS) $(CURL_INC) $(HARDENING_CXX) $(LDFLAGS) $(HARDENING_LD) -o $@ $(TUI_SRC) $(LIB_SRC) $(CURL_LIBS)
 
 llama-stats-dynamic: $(STATS_SRC) $(LIB_SRC) $(LIB_HDR) $(STATS_HDR)

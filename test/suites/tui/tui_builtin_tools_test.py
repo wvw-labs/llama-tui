@@ -252,7 +252,25 @@ def main() -> int:
             with open(os.path.join(tmp, "c.txt")) as f:
                 checks.check("write_file: overwrite content", f.read() == "second")
             checks.expect_in("edit_file miss: reported", "old_text not found in c.txt", text)
-            checks.expect_in("write_file bad dir: loud failure", "write failed", text)
+            import re as _re
+            _norm = _re.sub(r"\s+", "", _re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text))
+            checks.check("write_file bad dir: early guard fires",
+                         "directorynodirdoesnotexistorisnotwritable" in _norm)
+            # edit_file on a missing file: early guard, no read/write attempt
+            tui_extra = None
+            with TuiApp("llama-tui-dynamic", url=llama_url, cols=COLS,
+                        rows=ROWS, env=env, cwd=tmp) as tui10:
+                tui10.pump(2.5)
+                tui10.send_line("/tools built-in edit_file")
+                tui10.pump(1.0)
+                tui10.send_line("ghost.txt")
+                tui10.pump(0.8)
+                tui10.send_line("a")
+                tui10.pump(0.8)
+                tui10.send_line("b")
+                tui10.pump(1.5)
+            checks.expect_in("edit_file missing file: early guard",
+                             "error: ghost.txt: no such file", tui10.text)
             checks.expect_in("glob bad dir: loud failure", "search failed", text)
     return checks.summary()
 

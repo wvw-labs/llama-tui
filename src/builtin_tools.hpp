@@ -50,13 +50,24 @@ inline std::string sq(const std::string& s) {
     return out;
 }
 
-// Atomic write command for sh -c: the content (fed via stdin) lands in a
-// temp file next to the target and is moved into place with a single
-// rename - `cat > target` would truncate the target first and leave it
-// empty if the write dies halfway. On any failure the temp file is removed
-// and the target is untouched.
+// Early guard: fail before anything is written when the target's directory
+// does not exist or is not writable.
+inline std::string dir_guard(const std::string& path) {
+    return "d=\"$(dirname -- " + sq(path) + ")\"; "
+           "{ [ -d \"$d\" ] && [ -w \"$d\" ]; } || "
+           "{ printf 'error: %s: directory %s does not exist or is not writable\\n' " +
+           sq(path) + " \"$d\" >&2; exit 1; }; ";
+}
+
+// Atomic write command for sh -c: the directory is checked first (fail
+// early, before any content is written), then the content (fed via stdin)
+// lands in a temp file next to the target and is moved into place with a
+// single rename - `cat > target` would truncate the target first and leave
+// it empty if the write dies halfway. On any failure the temp file is
+// removed and the target is untouched.
 inline std::string atomic_write_cmd(const std::string& path) {
-    return "tmp=\"$(mktemp " + sq(path + ".llama-tui.XXXXXX") + ")\" && "
+    return dir_guard(path) +
+           "tmp=\"$(mktemp " + sq(path + ".llama-tui.XXXXXX") + ")\" && "
            "cat > \"$tmp\" && mv -f \"$tmp\" " + sq(path) +
            " || { rm -f \"$tmp\"; exit 1; }";
 }
@@ -328,7 +339,11 @@ inline std::string exec(const std::string& name, const mj::Value& params,
         }
         CapResult r = sh(atomic_write_cmd(path), c->str, timeout_sec);
         if (!r.err.empty()) { err = r.err; return {}; }
-        if (r.status != 0) { err = "write failed (exit " + std::to_string(r.status) + ")"; return {}; }
+        if (r.status != 0) {
+            err = "write failed (exit " + std::to_string(r.status) + ")" +
+                  (r.out.empty() ? "" : ": " + r.out);
+            return {};
+        }
         return "wrote " + std::to_string(c->str.size()) + " bytes to " + path;
     }
     if (name == "edit_file") {
@@ -339,6 +354,11 @@ inline std::string exec(const std::string& name, const mj::Value& params,
             err = "edit_file needs \"path\" and \"old_text\"";
             return {};
         }
+        // Fail early when the file is not there, before reading/writing.
+        CapResult chk = shd("[ -f " + sq(path) + " ] || { printf 'error: %s: no such file\\n' " +
+                            sq(path) + " >&2; exit 1; }");
+        if (!chk.err.empty()) { err = chk.err; return {}; }
+        if (chk.status != 0) { err = chk.out.empty() ? "read failed" : chk.out; return {}; }
         // Read, replace client-side, write back (exact text replacement).
         CapResult rd = shd("cat -- " + sq(path));
         if (!rd.err.empty()) { err = rd.err; return {}; }
@@ -362,7 +382,11 @@ inline std::string exec(const std::string& name, const mj::Value& params,
         // it.
         CapResult wr = sh(atomic_write_cmd(path), out, timeout_sec);
         if (!wr.err.empty()) { err = wr.err; return {}; }
-        if (wr.status != 0) { err = "write failed (exit " + std::to_string(wr.status) + ")"; return {}; }
+        if (wr.status != 0) {
+            err = "write failed (exit " + std::to_string(wr.status) + ")" +
+                  (wr.out.empty() ? "" : ": " + wr.out);
+            return {};
+        }
         return "replaced " + std::to_string(count) + " occurrence(s) in " + path;
     }
     if (name == "file_glob_search") {
