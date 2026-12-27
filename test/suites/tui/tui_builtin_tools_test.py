@@ -243,8 +243,22 @@ def main() -> int:
                 tui9.pump(0.8)
                 tui9.send("\n")
                 tui9.pump(1.5)
+                # the same cap limits write_file content: 2 KB > 1 KB cap,
+                # rejected before anything is written
+                tui9.send_line("/tools built-in write_file")
+                tui9.pump(1.0)
+                tui9.send_line("big2.txt")
+                tui9.pump(0.8)
+                tui9.send("z" * 2048)
+                tui9.pump(0.8)
+                tui9.send("\n")
+                tui9.pump(1.5)
             checks.expect_in("tool output cap: 1 KB cap truncates",
                              "truncated to 1 KB", tui9.text)
+            checks.expect_in("tool cap: oversized write rejected early",
+                             "content too large: 2048 bytes > 1 KB cap", tui9.text)
+            checks.check("tool cap: rejected write left no file",
+                         not os.path.exists(os.path.join(tmp, "big2.txt")))
             with open(os.path.join(tmp, "d.txt")) as f:
                 checks.check("edit_file: multi-replace file content", f.read() == "yy\nyy\n")
             # the files really changed (fake docker runs on the host fs here);

@@ -1586,9 +1586,13 @@ static std::string call_tool(const std::string& url, const std::string& tool,
     }
     if (!local_hit && builtin_tools::is_builtin(tool)) {
         // A built-in tool offered by the client: runs per call inside the
-        // docker container (docker exec), never directly on the host.
+        // docker container (docker exec), never directly on the host. The
+        // TOOL_OUTPUT_KB cap also limits the content write_file/edit_file
+        // accept (rejected before anything is spawned).
         std::string berr;
-        std::string r = builtin_tools::exec(tool, params, g_tool_timeout.load(), berr);
+        long cap_kb = g_tool_output_kb.load();
+        std::string r = builtin_tools::exec(tool, params, g_tool_timeout.load(),
+                                            cap_kb > 0 ? (size_t)cap_kb * 1024 : 0, berr);
         result = berr.empty() ? r : ("Error: " + berr);
         local_hit = true;
     }

@@ -287,8 +287,10 @@ inline bool pbool(const mj::Value& p, const char* key) {
 }
 
 // Execute a built-in tool inside the container. err set on failure.
+// max_bytes caps the content write_file/edit_file accept (0 = unlimited):
+// oversized content is rejected before anything is spawned.
 inline std::string exec(const std::string& name, const mj::Value& params,
-                        long timeout_sec, std::string& err) {
+                        long timeout_sec, size_t max_bytes, std::string& err) {
     auto sh = [&](const std::string& cmd, const std::string& stdin_data,
                   long t) -> CapResult {
         return run_in_container({"sh", "-c", cmd}, stdin_data, t);
@@ -337,6 +339,11 @@ inline std::string exec(const std::string& name, const mj::Value& params,
             err = "write_file needs \"path\" and \"content\"";
             return {};
         }
+        if (max_bytes > 0 && c->str.size() > max_bytes) {
+            err = "content too large: " + std::to_string(c->str.size()) + " bytes > " +
+                  std::to_string(max_bytes / 1024) + " KB cap";
+            return {};
+        }
         CapResult r = sh(atomic_write_cmd(path), c->str, timeout_sec);
         if (!r.err.empty()) { err = r.err; return {}; }
         if (r.status != 0) {
@@ -352,6 +359,11 @@ inline std::string exec(const std::string& name, const mj::Value& params,
         std::string new_text = pstr(params, "new_text");
         if (path.empty() || old_text.empty()) {
             err = "edit_file needs \"path\" and \"old_text\"";
+            return {};
+        }
+        if (max_bytes > 0 && new_text.size() > max_bytes) {
+            err = "new_text too large: " + std::to_string(new_text.size()) + " bytes > " +
+                  std::to_string(max_bytes / 1024) + " KB cap";
             return {};
         }
         // Fail early when the file is not there, before reading/writing.
