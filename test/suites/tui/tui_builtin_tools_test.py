@@ -261,6 +261,29 @@ def main() -> int:
                              "content too large: 2048 bytes > 1 KB cap", tui9.text)
             checks.check("tool cap: rejected write left no file",
                          not os.path.exists(os.path.join(tmp, "big2.txt")))
+            # exec_shell_command caps in a fresh run (the long input lines
+            # race with tui9's accumulated state otherwise)
+            with TuiApp("llama-tui-dynamic", url=llama_url, cols=COLS,
+                        rows=ROWS, env=env2, cwd=tmp) as tui10:
+                tui10.pump(2.5)
+                # oversized command text rejected early...
+                tui10.send_line("/tools built-in exec_shell_command")
+                tui10.pump(1.0)
+                tui10.send_line("echo " + "x" * 2000)
+                tui10.pump(0.8)
+                tui10.send("\n")
+                tui10.pump(1.5)
+                # ...and ulimit -f enforces the cap on files the command writes
+                tui10.send_line("/tools built-in exec_shell_command")
+                tui10.pump(1.0)
+                tui10.send_line("dd if=/dev/zero of=ul.bin bs=1024 count=4 2>&1; echo rc=$?")
+                tui10.pump(0.8)
+                tui10.send("\n")
+                tui10.pump(2.0)
+            checks.expect_in("exec cap: oversized command rejected early",
+                             "command too large: 2005 bytes > 1 KB cap", tui10.text)
+            checks.expect_in("exec write cap: ulimit enforced",
+                             "File too large", tui10.text)
             with open(os.path.join(tmp, "d.txt")) as f:
                 checks.check("edit_file: multi-replace file content", f.read() == "yy\nyy\n")
             # the files really changed (fake docker runs on the host fs here);
