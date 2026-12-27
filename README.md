@@ -461,7 +461,7 @@ LLAMA_LIVE_URL=http://myhost:8080 make test
 | `suites/tui/tui_mcp_test.py` | client-side MCP via `mcp.json`: http (streamable HTTP, incl. `isError` results), sse (HTTP+SSE transport, type inferred from the `/sse` URL and explicit `"type": "sse"`), stdio servers (per-call `docker exec` in the `LLAMA_TUI_MCP_DOCKER` container with a fake docker – incl. `-e` env passthrough – and the refusal without it), invalid configs (parse error, missing `mcpServers`, stdio without `command`, http without `url`, unknown type), the config merge (home + project + `LLAMA_TUI_MCP_CONFIG`, later files override duplicates with a warning, `./.mcp.json` accepted), `./.env` feeding `LLAMA_TUI_MCP_DOCKER`, `/clear` reinstating the servers, tool lists merged into `/tools`, direct calls, `/mcp`, `/mcp reload` |
 | `suites/tui/tui_builtin_tools_test.py` | the client's own built-ins when the server offers none: `read_file`/`write_file`/`edit_file`/`exec_shell_command`/`file_glob_search`/`grep_search`/`get_info`, all executed via `docker exec` in the container |
 | `suites/tui/tui_skills_test.py` | client-side skills: `.claude/skills` merge into list result, read from disk first, server fallback |
-| `suites/tui/tui_img_test.py` | `/img`: selector, directory navigation, direct path, `/img clear`, `read_image` tool with multimodal result, webp/downscale transcoding - including the real photos `test/data/slash.jpeg` (JPEG as-is) and `test/data/linus.webp` (WebP → png 2000x1267) |
+| `suites/tui/tui_img_test.py` | `/img`: selector, directory navigation, direct path, `/img clear`, `read_image` tool with multimodal result, webp/downscale transcoding - including the real photos `test/data/slash.jpeg` (JPEG as-is) and `test/data/linus.webp` (WebP → png 2000x1267); the `IMAGE_KB` cap (rejection names it), the 8-images-per-message limit and the >8 MB multimodal regression |
 | `suites/tui/tui_idle_silence_test.py` | idle rewrites no screen rows (selection-safe); busy streams do |
 | `suites/tui/tui_stream_timeout_test.py` | long silent prefill does not trip the SSE deadline (no idle kill while the server processes the prompt) |
 | `suites/tui/tui_tls_test.py`        | HTTPS end-to-end with a self-signed cert: `LLAMA_TUI_CA_BUNDLE`, `LLAMA_TUI_INSECURE=1`, clear SSL error without a CA |
@@ -501,6 +501,15 @@ server's `--metrics`), `/lora-adapters`. `/props` and `/lora-adapters` rarely
 change, so they are fetched once and cached; every poll only hits `/health`,
 `/slots` and `/metrics`. Live token rates are computed from `/slots` samples,
 so they work without `--metrics`.
+
+`/metrics` coverage: all metrics documented in the llama.cpp server README -
+the token/second counters, the `prompt_tokens_seconds` /
+`predicted_tokens_seconds` throughput gauges (preferred over the derived
+averages when present), `requests_processing`/`requests_deferred`,
+`n_tokens_max`, `n_decode_total`, `n_busy_slots_per_decode`, the three
+`spec_decode_*` counters plus the per-position accepted tokens, and the
+ten `prompt_cache_disk_*` metrics (the cache line only shows when something
+happened). Missing metrics degrade gracefully - nothing is faked as 0.
 
 Uptime: the **tool uptime** (exact - seconds since `llama-stats` started).
 No estimates. Shown in the SERVER section and in the JSON snapshot
