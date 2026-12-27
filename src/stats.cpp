@@ -244,11 +244,19 @@ Snapshot Collector::collect() {
         getm("llamacpp:spec_decode_num_draft_tokens_total", s.spec_draft_total);
         getm("llamacpp:spec_decode_num_accepted_tokens_total", s.spec_accepted_total);
         getm("llamacpp:spec_decode_num_drafts_total", s.spec_drafts_total);
+        getm("llamacpp:prompt_tokens_seconds", s.prompt_tokens_seconds);
+        getm("llamacpp:predicted_tokens_seconds", s.predicted_tokens_seconds);
 
-        if (s.tokens_predicted_seconds_total > 0.0) {
+        // Throughput: prefer the server's documented gauges when present,
+        // otherwise derive from the counters (graceful when missing).
+        if (s.predicted_tokens_seconds >= 0.0) {
+            s.gen_tps_avg = s.predicted_tokens_seconds;
+        } else if (s.tokens_predicted_seconds_total > 0.0) {
             s.gen_tps_avg = s.tokens_predicted_total / s.tokens_predicted_seconds_total;
         }
-        if (s.prompt_seconds_total > 0.0) {
+        if (s.prompt_tokens_seconds >= 0.0) {
+            s.prompt_tps_avg = s.prompt_tokens_seconds;
+        } else if (s.prompt_seconds_total > 0.0) {
             s.prompt_tps_avg = s.prompt_tokens_total / s.prompt_seconds_total;
         }
         if (s.spec_draft_total > 0.0) {
@@ -330,6 +338,8 @@ mj::Value Snapshot::to_json(const std::string& server) const {
     mj::Value derived = mj::Value::mkObj();
     derived["gen_tps_avg"] = mj::Value::mkNum(gen_tps_avg);
     derived["prompt_tps_avg"] = mj::Value::mkNum(prompt_tps_avg);
+    derived["predicted_tokens_seconds"] = mj::Value::mkNum(predicted_tokens_seconds);
+    derived["prompt_tokens_seconds"] = mj::Value::mkNum(prompt_tokens_seconds);
     derived["has_live"] = mj::Value::mkBool(has_live);
     derived["live_tps"] = mj::Value::mkNum(live_tps);
     derived["spec_accept_ratio"] = mj::Value::mkNum(spec_accept_ratio);

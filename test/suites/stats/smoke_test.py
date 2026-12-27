@@ -49,6 +49,9 @@ def main() -> int:
         checks.check("plain: health ok", "OK" in out)
         checks.check("plain: model shown", "test-model-7B-Q4_K_M.gguf" in out)
         checks.check("plain: throughput", "tok/s" in out)
+        # the server's documented throughput gauges are preferred over the
+        # counter-derived averages (mock: gauge 43.5 vs derived 42)
+        checks.check("plain: gauge throughput shown", "43.5" in out)
         checks.check("plain: slots table", "busy" in out or "idle" in out)
         checks.check("plain: spec decode", "accepted" in out)
         checks.check("plain: lora", "lora 1" in out)
@@ -61,6 +64,8 @@ def main() -> int:
         checks.check("json: parses", json_parses(out))
         checks.check("json: metrics parsed", '"llamacpp:prompt_tokens_total"' in out)
         checks.check("json: derived", '"live_tps"' in out)
+        checks.check("json: throughput gauges",
+                     '"predicted_tokens_seconds"' in out and '"prompt_tokens_seconds"' in out)
         checks.check("json: uptime", '"uptime"' in out and '"tool_sec"' in out)
 
         # exit codes

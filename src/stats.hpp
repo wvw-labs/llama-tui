@@ -70,6 +70,10 @@ struct Snapshot {
     double spec_draft_total = 0.0;
     double spec_accepted_total = 0.0;
     double spec_drafts_total = 0.0;
+    // Server-side throughput gauges (documented metrics; -1 = absent, then
+    // the averages are derived from the counters instead).
+    double prompt_tokens_seconds = -1.0;    // avg prompt throughput (tokens/s)
+    double predicted_tokens_seconds = -1.0; // avg generation throughput (tokens/s)
 
     // /lora-adapters (optional)
     bool has_lora = false;
