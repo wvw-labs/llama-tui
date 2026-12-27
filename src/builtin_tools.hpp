@@ -307,16 +307,13 @@ inline std::string exec(const std::string& name, const mj::Value& params,
         std::string cmd = pstr(params, "command");
         if (cmd.empty()) { err = "exec_shell_command needs a \"command\" parameter"; return {}; }
         // The write cap applies here too, early: an oversized command text
-        // is rejected before anything is spawned. Inside the container,
-        // ulimit -f limits every file the command writes to max_bytes
-        // (512-byte blocks); exceeding it kills the writer with SIGXFSZ.
+        // is rejected before anything is spawned. (No ulimit -f: it caps per
+        // file and would kill scripts mid-write; what the command writes is
+        // its business.)
         if (max_bytes > 0 && cmd.size() > max_bytes) {
             err = "command too large: " + std::to_string(cmd.size()) + " bytes > " +
                   std::to_string(max_bytes / 1024) + " KB cap";
             return {};
-        }
-        if (max_bytes > 0) {
-            cmd = "ulimit -f " + std::to_string(max_bytes / 512) + " 2>/dev/null; " + cmd;
         }
         long t = pint(params, "timeout", timeout_sec);
         if (t <= 0) t = timeout_sec;
