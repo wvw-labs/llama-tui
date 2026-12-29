@@ -5095,6 +5095,7 @@ int main(int argc, char** argv) {
         if (const char* lv = std::getenv("LLAMA_TUI_LOG_LEVEL")) lvl = log_::parse_level(lv);
         if (verbosity == 1) lvl = log_::DEBUG;
         if (verbosity >= 2) lvl = log_::TRACE;
+        log_::set_wire(verbosity >= 3);
         const char* dest = std::getenv("LLAMA_TUI_LOG");
         log_::init(dest ? dest : "", lvl);
         char cwd[4096];

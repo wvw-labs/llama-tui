@@ -37,6 +37,7 @@ namespace {
         FILE* file = nullptr;
         bool stderr_mirror = false;
         bool syslog = false;
+        bool wire = false; // -vvv: untruncated SSE payloads + HTTP bodies
         std::string path;
         std::mutex mtx;
     };
@@ -102,6 +103,8 @@ inline bool init(const std::string& dest, Level lvl) {
 }
 
 inline void set_level(Level lvl) { state().level = lvl; }
+inline void set_wire(bool on) { state().wire = on; }
+inline bool wire() { return state().wire; }
 
 inline const char* level_name(Level l) {
     switch (l) {

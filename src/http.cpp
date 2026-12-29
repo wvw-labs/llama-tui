@@ -177,7 +177,8 @@ namespace {
                 c.done = true;
                 break;
             }
-            L_TRACE("sse data: %s", payload.size() > 200 ? payload.substr(0, 200).c_str() : payload.c_str());
+            L_TRACE("sse data: %s", !log_::wire() && payload.size() > 200
+                        ? payload.substr(0, 200).c_str() : payload.c_str());
             (*c.on_event)(payload);
         }
         c.dec.erase(0, start);
@@ -352,6 +353,11 @@ HttpResult http_request(const std::string& url, const std::string& method,
             status, std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::system_clock::now().time_since_epoch()).count() - t0,
             res.body.size());
+    if (log_::wire() && !res.body.empty()) {
+        L_TRACE("http body [%s]: %s", method.c_str(),
+                res.body.size() > 4000 ? res.body.substr(0, 4000).c_str()
+                                       : res.body.c_str());
+    }
 
     if (rc == CURLE_OK) {
         // done
