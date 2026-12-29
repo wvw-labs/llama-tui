@@ -65,16 +65,22 @@ with `make screenshots-live` / `python3 test/tools/capture_screenshots.py
   via `POST /tools` (`{"tool": ..., "params": {...}}`) and returns the result
   as a `role: "tool"` message. The conversation then continues automatically
   (up to `LLAMA_TUI_MAX_TOOL_ROUNDS` rounds, default 300).
-- **Context compaction**: when a request uses more than ~80% of `n_ctx`
-  (reported via `timings.prompt_n` or `usage.prompt_tokens`), old messages
-  are dropped between turns and between tool rounds, keeping the system
-  prompt and the most recent messages. If the server still rejects a prompt
-  as context-exhausted, the client trims harder and retries the round.
-  `/compact [focus]` compacts on demand, and with `COMPACT=1`
-  (`/set COMPACT=1` / `LLAMA_TUI_COMPACT=1`) the dropped messages are
-  summarized by the model first and the summary is kept as a system message
-  - so a 2-hour session does not forget why a file was modified 40 tool
-  rounds ago (`/compact <focus>` steers the summary).
+- **Context compaction / session restart**: when a request uses more than ~80% of `n_ctx`
+  (reported via `timings.prompt_n` or `usage.prompt_tokens`), the default is a
+  **session restart**: the model documents the project state in `TODO.md`
+  (one short bullet per open item, decision and next step), writes a short
+  continuation prompt (CWD, TODO.md, open work, next step), and llama-tui
+  clears the session and continues with that prompt. Both instructions are
+  customizable via `LLAMA_TUI_COMPACT_TODO` / `LLAMA_TUI_COMPACT_RESUME`
+  (or `/set COMPACT_TODO=...`, `/set COMPACT_RESUME=...`);
+  `LLAMA_TUI_COMPACT_RESTART=0` falls back to plain trimming (old messages
+  dropped between turns and between tool rounds, keeping the system prompt
+  and the most recent messages; on a context-exhausted rejection the client
+  trims harder and retries). `/compact [focus]` compacts on demand, and with
+  `COMPACT=1` the dropped messages are summarized by the model first and the
+  summary is kept as a system message - so a 2-hour session does not forget
+  why a file was modified 40 tool rounds ago (`/compact <focus>` steers the
+  summary).
 - **Headless / pipe mode**: `llama-tui -p "PROMPT"` (or piped stdin) skips
   the raw terminal, reads stdin as context, runs the full agentic
   tool-calling turn and streams the assistant response to stdout - the agent
@@ -485,6 +491,7 @@ LLAMA_LIVE_URL=http://myhost:8080 make test
 | `suites/tui/tui_save_test.py`       | `/save`: whole chat, last X messages, last X code blocks, `chats/<date>/` folder, argument validation |
 | `suites/tui/tui_headless_test.py`   | headless / pipe mode: `-p PROMPT`, piped stdin, `git diff \| llama-tui -p`, exit codes, `--load` |
 | `suites/tui/tui_compact_test.py`    | `/compact` and `COMPACT`: simple vs LLM-summarized compaction, focus forwarding, summary kept as system message |
+| `suites/tui/tui_compact_restart_test.py` | session restart at the context threshold: TODO.md documented via built-in write_file, continuation prompt starts the fresh session, `COMPACT_RESTART=0` falls back to trimming |
 | `suites/tui/tui_load_test.py`       | session resume: `/save` JSON state file, `--load` at startup, `/load` for `.json` and `.md` |
 | `suites/tui/live_server_test.py`    | connection, `/props` and a chat turn against a **real** server (skipped if unreachable) |
 | `suites/tui/stress_pty_test.py`     | measures the render rate while streaming (informational) |

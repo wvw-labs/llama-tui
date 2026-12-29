@@ -109,6 +109,36 @@ static std::vector<mj::Value> g_messages;
 // summarized first and the summary is kept as a system message).
 static std::atomic<int> g_compact_mode{0};
 
+// Session-restart compaction (default on at the context threshold): instead
+// of dropping old messages, the model documents the project state in TODO.md
+// and writes a short continuation prompt; llama-tui then clears the session
+// and continues with that prompt. Both instructions are customizable via
+// LLAMA_TUI_COMPACT_TODO / LLAMA_TUI_COMPACT_RESUME (and /set COMPACT_TODO /
+// COMPACT_RESUME); LLAMA_TUI_COMPACT_RESTART=0 falls back to plain trimming.
+static std::mutex g_compact_prompt_mtx;
+static std::string g_compact_todo_prompt =
+    "The context window is nearly full. Document the current project state in "
+    "TODO.md in the working directory: one short, concise bullet per open item, "
+    "decision and next step - no prose. Use your file tools.";
+static std::string g_compact_resume_prompt =
+    "Write a short continuation prompt for a fresh session picking this work "
+    "up again: working directory, a pointer to TODO.md, the open work and the "
+    "next step. Output only the prompt text.";
+static std::atomic<int> g_compact_restart{1};
+// Set while compact_restart_session() runs its internal turns: those turns
+// must not re-trigger the threshold check (else a small context window would
+// restart the session after every single turn, forever).
+static std::atomic<bool> g_compact_in_restart{0};
+
+static std::string compact_todo_prompt() {
+    std::lock_guard<std::mutex> l(g_compact_prompt_mtx);
+    return g_compact_todo_prompt;
+}
+static std::string compact_resume_prompt() {
+    std::lock_guard<std::mutex> l(g_compact_prompt_mtx);
+    return g_compact_resume_prompt;
+}
+
 // Headless / pipe mode (-p PROMPT or piped stdin): no raw terminal, no
 // alternate screen. Assistant deltas stream to stdout, tool progress and
 // status go to stderr.
@@ -2758,7 +2788,24 @@ static size_t compact_messages(std::vector<mj::Value>& msgs, int prompt_n,
     return removed;
 }
 
+static void run_chat_turn();
+static bool compact_restart_session(int prompt_n);
+
 static void trim_history_if_needed(int prompt_n) {
+    if (g_compact_in_restart.load()) return; // internal restart turn
+    // At the context threshold: restart the session via TODO.md + a fresh
+    // continuation prompt (default), plain trimming as fallback.
+    bool pressure = false;
+    {
+        std::lock_guard<std::mutex> l(g_msg_mtx);
+        pressure = g_n_ctx.load() > 0 &&
+                   (long long)prompt_n * 5 > (long long)g_n_ctx.load() * 4;
+    }
+    // COMPACT=1 (LLM-summarized) keeps priority over the session restart.
+    if (pressure && g_compact_restart.load() && g_compact_mode.load() == 0 &&
+        compact_restart_session(prompt_n)) {
+        return;
+    }
     std::lock_guard<std::mutex> l(g_msg_mtx);
     bool summarized = false;
     size_t removed = compact_messages(g_messages, prompt_n, std::string(),
@@ -3243,9 +3290,13 @@ static void run_chat_turn() {
             if (const mj::Value* pn = timings.find("prompt_n")) {
                 if (pn->is_number()) last_prompt_n = mj::clamp_i(pn->as_number());
             }
+        }
+        {
             // usage.prompt_tokens is the reliable prompt size; without it
             // (servers that send no timings object) compaction would never
-            // trigger - the larger of the two counts wins.
+            // trigger - the larger of the two counts wins. Kept outside the
+            // timings check: many servers send usage but no timings, and then
+            // mid-turn compaction used to stay dead.
             if (turn_prompt_tokens > last_prompt_n) last_prompt_n = (int)turn_prompt_tokens;
             if (const mj::Value* pps = timings.find("predicted_per_second")) {
                 if (pps->is_number()) turn_pred_per_second = pps->as_number();
@@ -3368,6 +3419,103 @@ static void run_chat_turn() {
     }
 }
 
+// Context-threshold session restart (see g_compact_restart): the model
+// documents the project state in TODO.md (agentic round, with tools), then
+// writes a short continuation prompt; llama-tui clears the session and runs a
+// fresh turn with that prompt. Returns false when the model produced no
+// prompt (then the caller falls back to plain trimming).
+static bool compact_restart_session(int prompt_n) {
+    (void)prompt_n;
+    std::vector<mj::Value> hist;
+    {
+        std::lock_guard<std::mutex> l(g_msg_mtx);
+        hist = g_messages;
+    }
+    if (hist.empty()) return false;
+    L_INFO("compact restart: session restart via TODO.md + continuation prompt");
+    g_compact_in_restart = true;
+    push_event({"info", "Context threshold - documenting state in TODO.md ..."});
+
+    // 1. documentation round: full agentic turn with the TODO instruction
+    {
+        std::lock_guard<std::mutex> l(g_msg_mtx);
+        mj::Value m = mj::mkObj();
+        m["role"] = mj::mkStr("user");
+        m["content"] = mj::mkStr(compact_todo_prompt());
+        g_messages.push_back(m);
+    }
+    run_chat_turn();
+
+    // 2. continuation prompt: one non-streaming request over the new history
+    std::vector<mj::Value> snap;
+    std::string model;
+    {
+        std::lock_guard<std::mutex> l(g_msg_mtx);
+        snap = g_messages;
+    }
+    {
+        std::lock_guard<std::mutex> l(g_state_mtx);
+        model = g_model;
+    }
+    std::string resume;
+    {
+        mj::Value req = mj::mkObj();
+        req["model"] = mj::mkStr(model);
+        mj::Value marr = mj::mkArr();
+        for (const auto& m : snap) marr.push(m);
+        mj::Value um = mj::mkObj();
+        um["role"] = mj::mkStr("user");
+        um["content"] = mj::mkStr(compact_resume_prompt());
+        marr.push(um);
+        req["messages"] = marr;
+        req["stream"] = mj::mkBool(false);
+        HttpResult r = http_request(get_url() + "/v1/chat/completions", "POST",
+                                    mj::dump(req), auth_headers(), g_tool_timeout,
+                                    is_aborted, kHttpJsonBodyCap);
+        if (r.ok()) {
+            try {
+                mj::Value v = mj::parse(r.body);
+                const mj::Value* ch = v.find("choices");
+                if (ch && ch->is_array() && !ch->arr.empty()) {
+                    const mj::Value* m = ch->arr[0].find("message");
+                    if (m) {
+                        if (const mj::Value* c = m->find("content")) {
+                            if (c->is_string()) resume = c->str;
+                        }
+                    }
+                }
+            } catch (...) {}
+        }
+    }
+    if (resume.empty()) {
+        push_event({"warn", "Continuation prompt empty - falling back to trimming."});
+        return false;
+    }
+
+    // 3. fresh session with the new prompt (keep a leading system message)
+    {
+        std::lock_guard<std::mutex> l(g_msg_mtx);
+        mj::Value sys;
+        bool have_sys = false;
+        if (!g_messages.empty()) {
+            const mj::Value* r = g_messages[0].find("role");
+            have_sys = r && r->is_string() && r->str == "system";
+            if (have_sys) sys = g_messages[0];
+        }
+        g_messages.clear();
+        if (have_sys) g_messages.push_back(sys);
+        mj::Value m = mj::mkObj();
+        m["role"] = mj::mkStr("user");
+        m["content"] = mj::mkStr(resume);
+        g_messages.push_back(m);
+    }
+    push_event({"info", "Session restarted - continuing with: " +
+                 utf8_truncate(resume, 120)});
+    run_chat_turn();
+    g_compact_in_restart = false;
+    return true;
+}
+
 // The worker loop. A turn started by ENTER (queued == false) runs the current
 // history first; a turn started by /run (queued == true) goes straight to the
 // queue. After that, the queue is drained: every queued prompt starts a new
@@ -3461,7 +3609,7 @@ static const HelpEntry kHelpCommands[] = {
     {"/queue",    "list queued prompts; /queue rm <n> removes one"},
     {"/img",      "attach an image to the next message: /img [filter] (selector), /img <path>, /img clear"},
     {"/save",     "save the chat to chats/<date>/ as .md + resumable .json state (/save X: last X messages, /save X code: last X code blocks)"},
-    {"/compact",  "compact the history now (/compact <focus>: with COMPACT=1 the summary focuses on <focus>)"},
+    {"/compact",  "compact the history now (/compact <focus>: with COMPACT=1 the summary focuses on <focus>); at the context threshold the session restarts via TODO.md + continuation prompt (COMPACT_RESTART, COMPACT_TODO, COMPACT_RESUME)"},
     {"/load",     "resume a session: /load <path to a chat .json or .md export> (also: --load at startup)"},
     {"/clear",    "delete chat history, queue and screen; re-load .env, mcp.json and CLAUDE.md/AGENTS.md like a fresh start"},
     {"/quit",     "exit the app"},
@@ -3514,6 +3662,13 @@ static void show_settings() {
     add_line("  TOOL_WRITE_KB   = " + std::to_string(g_tool_write_kb.load()) + " KB", 36);
     add_line("  IMAGE_KB        = " + std::to_string(g_image_kb.load()) + " KB", 36);
     add_line("  MAX_TOOL_ROUNDS = " + std::to_string(g_max_tool_rounds.load()), 36);
+    add_line("  COMPACT_RESTART = " + std::to_string(g_compact_restart.load()) +
+             " (session restart via TODO.md at the context threshold)", 36);
+    {
+        std::lock_guard<std::mutex> l(g_compact_prompt_mtx);
+        add_line("  COMPACT_TODO    = " + utf8_truncate(g_compact_todo_prompt, 60) + "...", 36);
+        add_line("  COMPACT_RESUME  = " + utf8_truncate(g_compact_resume_prompt, 60) + "...", 36);
+    }
     add_line("  CONNECT_TIMEOUT = " + std::to_string(http_connect_timeout()) + " s", 36);
     add_line("  SSE_TIMEOUT     = " + std::to_string(http_sse_deadline()) + " s", 36);
     add_line("  SCROLLBACK      = " + std::to_string(g_scrollback.load()) +
@@ -3583,16 +3738,25 @@ static void handle_set(const std::string& arg) {
         return;
     }
 
+    if (name == "COMPACT_TODO" || name == "COMPACT_RESUME") {
+        std::lock_guard<std::mutex> l(g_compact_prompt_mtx);
+        if (name == "COMPACT_TODO") g_compact_todo_prompt = value;
+        else g_compact_resume_prompt = value;
+        add_line(name + " updated (" + std::to_string(value.size()) + " chars)", 32);
+        return;
+    }
+
     bool numeric = (name == "HTTP_TIMEOUT" || name == "TOOL_TIMEOUT" || name == "TOOL_READ_KB" ||
                     name == "TOOL_WRITE_KB" || name == "IMAGE_KB" || name == "MAX_TOOL_ROUNDS" ||
                     name == "CONNECT_TIMEOUT" || name == "SSE_TIMEOUT" || name == "SCROLLBACK" ||
-                    name == "LOOP_REPEAT" || name == "INSECURE" || name == "COMPACT");
+                    name == "LOOP_REPEAT" || name == "INSECURE" || name == "COMPACT" ||
+                    name == "COMPACT_RESTART");
     if (!numeric) { add_line("Unknown setting: " + name + " (see /help)", 31); return; }
 
     // SCROLLBACK and LOOP_REPEAT accept 0 (unlimited / guard off);
     // INSECURE and COMPACT accept 0/1.
     long min_val = (name == "SCROLLBACK" || name == "LOOP_REPEAT" ||
-                    name == "INSECURE" || name == "COMPACT" ||
+                    name == "INSECURE" || name == "COMPACT" || name == "COMPACT_RESTART" ||
                     name == "TOOL_READ_KB" || name == "TOOL_WRITE_KB" ||
                     name == "IMAGE_KB") ? 0 : 1;
     long n;
@@ -3613,6 +3777,7 @@ static void handle_set(const std::string& arg) {
     else if (name == "LOOP_REPEAT") g_loop_repeat = n;
     else if (name == "INSECURE") http_set_insecure(n != 0);
     else if (name == "COMPACT") g_compact_mode = (n != 0) ? 1 : 0;
+    else if (name == "COMPACT_RESTART") g_compact_restart = (n != 0) ? 1 : 0;
     std::string suffix = (name == "SCROLLBACK" && n == 0) ? " (unlimited)"
                        : (name == "LOOP_REPEAT" && n < 2) ? " (off)"
                        : (name == "COMPACT" && n != 0) ? " (llm summary)" : "";
@@ -4418,22 +4583,11 @@ static void submit() {
             const mj::Value* r = g_messages[k].find("role");
             if (!r || !r->is_string() || r->str != "user") continue;
             if (msg_content_text(g_messages[k]) != text) break;
-            // k is the last user message with this content; check the tail
-            bool interrupted_tail = false;
-            for (size_t j = k + 1; j < g_messages.size(); j++) {
-                const mj::Value* rj = g_messages[j].find("role");
-                std::string rj_s = (rj && rj->is_string()) ? rj->str : "";
-                if (rj_s == "user") break;
-                if (rj_s == "assistant" && j + 1 == g_messages.size()) {
-                    const mj::Value* cj = g_messages[j].find("content");
-                    interrupted_tail = cj && cj->is_string() &&
-                        cj->str.rfind("[Generation interrupted:", 0) == 0;
-                }
-            }
-            bool nothing_after = (k + 1 == g_messages.size());
-            if (interrupted_tail || nothing_after) {
-                g_messages.erase(g_messages.begin() + (long)k, g_messages.end());
-            }
+            // An identical resend replaces the previous identical turn
+            // wholesale. Keeping both stacked the same user message twice in
+            // the history - the model then complains about "the user repeating
+            // themselves" - and doubled the context for no reason.
+            g_messages.erase(g_messages.begin() + (long)k, g_messages.end());
             break;
         }
         g_messages.push_back(msg);
@@ -4745,8 +4899,8 @@ static void apply_event(const Event& e) {
         add_line("Error: " + e.text, 31);
         return;
     }
-    if (e.kind == "status" || e.kind == "info") {
-        add_line(e.text, 90);
+    if (e.kind == "status" || e.kind == "info" || e.kind == "warn") {
+        add_line(e.text, e.kind == "warn" ? 33 : 90);
         return;
     }
     if (e.kind == "perf") {
@@ -4964,7 +5118,7 @@ static int run_headless(const std::string& prompt, const std::string& load_path)
             } else if (e.kind == "error") {
                 g_headless_failed = true;
                 fprintf(stderr, "error: %s\n", e.text.c_str());
-            } else if (e.kind == "status" || e.kind == "info") {
+            } else if (e.kind == "status" || e.kind == "info" || e.kind == "warn") {
                 fprintf(stderr, "%s\n", e.text.c_str());
             }
             // "perf" and "done": ignored
@@ -5022,6 +5176,17 @@ int main(int argc, char** argv) {
         char* end = nullptr;
         long n = std::strtol(lr, &end, 10);
         if (end != lr && *end == '\0' && n >= 0) g_loop_repeat = n; // 0 = off
+    }
+    if (const char* ct = std::getenv("LLAMA_TUI_COMPACT_TODO")) {
+        std::lock_guard<std::mutex> l(g_compact_prompt_mtx);
+        g_compact_todo_prompt = ct;
+    }
+    if (const char* cr = std::getenv("LLAMA_TUI_COMPACT_RESUME")) {
+        std::lock_guard<std::mutex> l(g_compact_prompt_mtx);
+        g_compact_resume_prompt = cr;
+    }
+    if (const char* cx = std::getenv("LLAMA_TUI_COMPACT_RESTART")) {
+        g_compact_restart = (std::string(cx) != "0") ? 1 : 0;
     }
     if (const char* ln = std::getenv("LLAMA_TUI_LOOP_NUDGE")) {
         std::lock_guard<std::mutex> l(g_nudge_mtx);

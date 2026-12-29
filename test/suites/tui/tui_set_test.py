@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(
 
 from framework import Checks, Server, TuiApp
 
-COLS, ROWS = 100, 30
+COLS, ROWS = 100, 45
 
 
 def main() -> int:
