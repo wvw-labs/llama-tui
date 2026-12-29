@@ -19,6 +19,11 @@ LDFLAGS ?= -pthread
 HARDENING_CXX := -fstack-protector-strong -D_FORTIFY_SOURCE=2
 HARDENING_LD  := -Wl,-z,relro,-z,now
 
+# Version string baked into the binaries at build time: the tag when building
+# on/near a tag, else the short hash (+ "-dirty" for uncommitted changes).
+# Falls back to "unknown" outside a git checkout (e.g. tarball builds).
+VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo unknown)
+
 # Shared libraries (identical for both binaries - no code duplication).
 LIB_SRC := src/http.cpp
 LIB_HDR := src/http.hpp src/json.hpp
@@ -65,7 +70,7 @@ llama-tui: $(TUI_SRC) $(TUI_HDR) $(LIB_SRC) $(LIB_HDR)
 
 # Standalone static binary for the dashboard; shares http/json with llama-tui.
 llama-stats: $(STATS_SRC) $(LIB_SRC) $(LIB_HDR) $(STATS_HDR)
-	$(CXX) $(CXXFLAGS) $(CURL_INC) $(HARDENING_CXX) $(STATIC_FLAGS) $(LDFLAGS) $(HARDENING_LD) -o $@ $(STATS_SRC) $(LIB_SRC) $(CURL_LIBS)
+	$(CXX) $(CXXFLAGS) -DVERSION='"$(VERSION)"' $(CURL_INC) $(HARDENING_CXX) $(STATIC_FLAGS) $(LDFLAGS) $(HARDENING_LD) -o $@ $(STATS_SRC) $(LIB_SRC) $(CURL_LIBS)
 
 # Release build: static + stripped (smaller)
 release: all
@@ -78,7 +83,7 @@ llama-tui-dynamic: $(TUI_SRC) $(TUI_HDR) $(LIB_SRC) $(LIB_HDR)
 	$(CXX) $(CXXFLAGS) $(CURL_INC) $(HARDENING_CXX) $(LDFLAGS) $(HARDENING_LD) -o $@ $(TUI_SRC) $(LIB_SRC) $(CURL_LIBS)
 
 llama-stats-dynamic: $(STATS_SRC) $(LIB_SRC) $(LIB_HDR) $(STATS_HDR)
-	$(CXX) $(CXXFLAGS) $(CURL_INC) $(HARDENING_CXX) $(LDFLAGS) $(HARDENING_LD) -o $@ $(STATS_SRC) $(LIB_SRC) $(CURL_LIBS)
+	$(CXX) $(CXXFLAGS) -DVERSION='"$(VERSION)"' $(CURL_INC) $(HARDENING_CXX) $(LDFLAGS) $(HARDENING_LD) -o $@ $(STATS_SRC) $(LIB_SRC) $(CURL_LIBS)
 
 dynamic: llama-tui-dynamic llama-stats-dynamic
 

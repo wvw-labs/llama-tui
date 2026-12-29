@@ -518,10 +518,10 @@ No estimates. Shown in the SERVER section and in the JSON snapshot
 ```sh
 ./llama-stats                            # TUI, default http://127.0.0.1:8080
 ./llama-stats http://llama-cpp:8080      # URL as argument
-LLAMA_STATS_URL=http://host:8080 ./llama-stats
-LLAMA_STATS_API_KEY=*** ./llama-stats
-LLAMA_STATS_CA_BUNDLE=/path/ca.pem ./llama-stats   # TLS: custom CA bundle
-LLAMA_STATS_INSECURE=1 ./llama-stats               # TLS: skip verification
+LLAMA_TUI_URL=http://host:8080 ./llama-stats
+LLAMA_TUI_API_KEY=*** ./llama-stats
+LLAMA_TUI_CA_BUNDLE=/path/ca.pem ./llama-stats   # TLS: custom CA bundle
+LLAMA_TUI_INSECURE=1 ./llama-stats               # TLS: skip verification
 ./llama-stats --help
 ```
 
@@ -545,7 +545,7 @@ watch -n 2 llama-stats --plain --no-color            # classic watch loop
 Options: `URL`/`--url`, `--interval S` (default 1.0), `--window S` (sliding
 window for live rates, default 3.0), `--timeout S` (default 5), `--api-key-file
 F` (read the bearer token from the first line of file `F`), `--no-color`. The
-API key is taken from `--api-key-file` or the `LLAMA_STATS_API_KEY` environment
+API key is taken from `--api-key-file` or the `LLAMA_TUI_API_KEY` environment
 variable - never from `--api-key` on the command line, because argv is visible
 to other local users via the process list. Exit status: `0` reachable,
 `1` unreachable, `2` usage error. Keys in the TUI: `q`/Ctrl-C quit, `r` refresh,
@@ -583,7 +583,7 @@ binaries.
   `make deps` (Alpine packages + source builds for OpenSSL/libpsl; see
   `scripts/fetch-deps.sh`).
 - Secrets stay out of argv and the input history: `llama-stats` takes the API
-  key from `--api-key-file` or `LLAMA_STATS_API_KEY` (never `--api-key` on the
+  key from `--api-key-file` or `LLAMA_TUI_API_KEY` (never `--api-key` on the
   command line), and `/set API_KEY=...` is kept out of the input history so
   the up arrow cannot reveal it. Server output is sanitised (control/escape
   sequences stripped) identically in both binaries (`src/sanitize.hpp`).

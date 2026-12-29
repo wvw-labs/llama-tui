@@ -7,6 +7,7 @@ model still loading (503) and chunked transfer encoding.
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -52,6 +53,13 @@ def main() -> int:
         # the server's documented throughput gauges are preferred over the
         # counter-derived averages (mock: gauge 43.5 vs derived 42)
         checks.check("plain: gauge throughput shown", "43.5" in out)
+        # the gen and prompt rate lines must both be there, with values
+        live_lines = [l for l in out.splitlines() if re.match(r"\s+gen\s", l)]
+        prompt_lines = [l for l in out.splitlines() if re.match(r"\s+prompt\s", l)]
+        checks.check("plain: gen rate line with value",
+                     bool(live_lines) and "tok/s" in live_lines[0] and "43.5" in live_lines[0])
+        checks.check("plain: prompt rate line with value",
+                     bool(prompt_lines) and "tok/s" in prompt_lines[0] and "3100.0" in prompt_lines[0])
         # disk prompt cache + spec per-position (documented metrics)
         checks.check("plain: cache disk line", "12 saves" in out and "3 files" in out)
         checks.check("plain: spec per-pos", "p0:600" in out and "p1:150" in out)
@@ -108,6 +116,19 @@ def main() -> int:
         rc, out = run("--plain", url)
         checks.check("loading: shown", "LOADING" in out)
         checks.check("loading: exit 0 (reachable)", rc == 0)
+
+    # throughput gauges reported as 0: must fall back to the counter-derived
+    # averages (tokens_total / seconds_total), not show "-"
+    with Server("stats_mock_server.py", env={"MOCK_ZERO_GAUGES": "1"}) as url:
+        rc, out = run("--plain", url)
+        live_lines = [l for l in out.splitlines() if re.match(r"\s+gen\s", l)]
+        prompt_lines = [l for l in out.splitlines() if re.match(r"\s+prompt\s", l)]
+        # the gen line may carry a cumulative rate and/or a "live N tok/s"
+        # suffix (the mock toggles busy/idle); either way it must show values
+        checks.check("zero gauges: gen falls back to derived",
+                     bool(live_lines) and live_lines[0].count("tok/s") >= 1)
+        checks.check("zero gauges: prompt falls back to derived",
+                     bool(prompt_lines) and "tok/s" in prompt_lines[0] and "-" not in prompt_lines[0].split("prompt", 1)[1])
 
     # chunked transfer encoding
     with Server("stats_mock_server.py", env={"MOCK_CHUNKED": "1"}) as url:

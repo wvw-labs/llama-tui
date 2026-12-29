@@ -268,14 +268,16 @@ Snapshot Collector::collect() {
         }
         std::sort(s.spec_per_pos.begin(), s.spec_per_pos.end());
 
-        // Throughput: prefer the server's documented gauges when present,
-        // otherwise derive from the counters (graceful when missing).
-        if (s.predicted_tokens_seconds >= 0.0) {
+        // Throughput: prefer the server's documented gauges when present and
+        // non-zero, otherwise derive from the counters (graceful when missing).
+        // A zero gauge means "no generation happened since start" - it must
+        // not shadow the derived value.
+        if (s.predicted_tokens_seconds > 0.0) {
             s.gen_tps_avg = s.predicted_tokens_seconds;
         } else if (s.tokens_predicted_seconds_total > 0.0) {
             s.gen_tps_avg = s.tokens_predicted_total / s.tokens_predicted_seconds_total;
         }
-        if (s.prompt_tokens_seconds >= 0.0) {
+        if (s.prompt_tokens_seconds > 0.0) {
             s.prompt_tps_avg = s.prompt_tokens_seconds;
         } else if (s.prompt_seconds_total > 0.0) {
             s.prompt_tps_avg = s.prompt_tokens_total / s.prompt_seconds_total;

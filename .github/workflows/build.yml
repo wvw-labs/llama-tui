@@ -17,7 +17,11 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+      # fetch-depth 0 so all tags are present: the Makefile derives VERSION
+      # from `git describe --tags --always --dirty` at build time.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Build image (Dockerfile = build pipeline)
         run: docker build -t llama-tui .

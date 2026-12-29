@@ -24,7 +24,12 @@
 
 namespace {
 
-    const char* VERSION = "1.0.0";
+    // Version comes from the build: the Makefile passes -DVERSION="$(git describe
+    // --tags --always --dirty)". The fallback keeps out-of-tree builds working.
+#ifndef VERSION
+#define VERSION "unknown"
+#endif
+    const char* kVersion = VERSION;
 
     // Pretty-printer on top of mj::Value (mj::dump is compact only).
     void dump_pretty_into(const mj::Value& v, std::string& out, int indent_size, int depth) {
@@ -79,20 +84,20 @@ namespace {
                 "Usage: llama-stats [options] [URL]\n"
                 "\n"
                 "Options:\n"
-                "  URL              server URL (default: $LLAMA_STATS_URL or http://127.0.0.1:8080)\n"
+                "  URL              server URL (default: $LLAMA_TUI_URL or http://127.0.0.1:8080)\n"
                 "  --url URL        same as the positional URL\n"
                 "  --interval S     polling interval in seconds (default 1.0)\n"
                 "  --window S       sliding window for live token rates (default 3.0)\n"
                 "  --timeout S      HTTP timeout in seconds (default 5)\n"
                 "  --api-key-file F read the bearer token from file F (first line)\n"
-                "                   (or set $LLAMA_STATS_API_KEY; a bare --api-key is\n"
+                "                   (or set $LLAMA_TUI_API_KEY; a bare --api-key is\n"
                 "                   rejected because argv is visible in the process list)\n"
                 "  --json           print one JSON snapshot and exit (pipe into jq)\n"
                 "  --plain          print one plain-text snapshot and exit\n"
                 "  --watch          print plain-text snapshots every --interval (like watch)\n"
                 "  --no-color       disable ANSI colors\n"
-        "Env: LLAMA_STATS_CA_BUNDLE=F  PEM CA bundle (or single cert) for TLS\n"
-        "     LLAMA_STATS_INSECURE=1   skip TLS verification (self-signed)\n"
+        "Env: LLAMA_TUI_CA_BUNDLE=F  PEM CA bundle (or single cert) for TLS\n"
+        "     LLAMA_TUI_INSECURE=1   skip TLS verification (self-signed)\n"
                 "  -h, --help       show this help and exit\n"
                 "  -V, --version    show version and exit\n"
                 "\n"
@@ -104,7 +109,7 @@ namespace {
                 "without it. The tool never writes to the server.\n"
                 "\n"
                 "Exit status: 0 ok, 1 server unreachable, 2 usage error.\n",
-                VERSION);
+                kVersion);
     }
 
     // Read the bearer token from a file (first line, trailing whitespace
@@ -134,8 +139,8 @@ namespace {
 
     bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         // Env defaults.
-        if (const char* e = getenv("LLAMA_STATS_URL")) o.url = e;
-        if (const char* e = getenv("LLAMA_STATS_API_KEY")) o.api_key = e;
+        if (const char* e = getenv("LLAMA_TUI_URL")) o.url = e;
+        if (const char* e = getenv("LLAMA_TUI_API_KEY")) o.api_key = e;
         if (o.url.empty()) o.url = "http://127.0.0.1:8080";
             bool url_from_cli = false; // a URL given as argument overrides the env default
 
@@ -149,13 +154,13 @@ namespace {
                     return argv[++i];
                 };
                 if (a == "-h" || a == "--help") { usage(stdout); exit(0); }
-                if (a == "-V" || a == "--version") { printf("llama-stats %s\n", VERSION); exit(0); }
+                if (a == "-V" || a == "--version") { printf("llama-stats %s\n", kVersion); exit(0); }
                 else if (a == "--url") { const char* v = need_value("--url"); if (!v) return false; o.url = v; url_from_cli = true; }
                 else if (a == "--api-key") {
                     // Refuse: argv is world-readable via the process list, so a
                     // key passed here leaks to other local users.
                     err = "--api-key is not accepted (it would be visible in the process list); "
-                          "use --api-key-file PATH or the LLAMA_STATS_API_KEY environment variable";
+                          "use --api-key-file PATH or the LLAMA_TUI_API_KEY environment variable";
                     return false;
                 }
                 else if (a == "--api-key-file") {
@@ -212,8 +217,8 @@ int main(int argc, char** argv) {
     // UTF-8 aware wcwidth() for the cell-width aware layout (same as llama-tui)
     std::setlocale(LC_CTYPE, "");
     // TLS overrides (same semantics as llama-tui's LLAMA_TUI_CA_BUNDLE / _INSECURE)
-    if (const char* ca = std::getenv("LLAMA_STATS_CA_BUNDLE")) http_set_ca_bundle(ca);
-    if (const char* ins = std::getenv("LLAMA_STATS_INSECURE")) {
+    if (const char* ca = std::getenv("LLAMA_TUI_CA_BUNDLE")) http_set_ca_bundle(ca);
+    if (const char* ins = std::getenv("LLAMA_TUI_INSECURE")) {
         std::string v = ins;
         for (auto& c : v) c = (char)std::tolower((unsigned char)c);
         http_set_insecure(v == "1" || v == "true" || v == "yes" || v == "on");

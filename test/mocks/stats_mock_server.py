@@ -27,8 +27,17 @@ BOTH_BUSY = os.environ.get("MOCK_BOTH_BUSY") == "1"
 _BUSY_SLOTS_ENV = os.environ.get("MOCK_BUSY_SLOTS")
 # MOCK_OLD_SLOTS=1 serves the legacy object-shaped next_token (old servers).
 OLD_SLOTS = os.environ.get("MOCK_OLD_SLOTS") == "1"
+# MOCK_ZERO_GAUGES=1 reports both throughput gauges as 0 (server that has not
+# generated anything yet): llama-stats must then fall back to the counter-derived
+# averages instead of showing nothing.
+ZERO_GAUGES = os.environ.get("MOCK_ZERO_GAUGES") == "1"
 
+# Counters start at a small non-zero base so the counter-derived fallback
+# averages (tokens_total / seconds_total) are defined even when the client
+# queries within the first second after server start.
 START = time.time()
+BASE_PROMPT_TOKENS = 3000
+BASE_PREDICTED_TOKENS = 42
 
 PROPS = {
     "default_generation_settings": {
@@ -99,22 +108,22 @@ def metrics():
     lines = [
         "# HELP llamacpp:prompt_tokens_total Number of prompt tokens processed.",
         "# TYPE llamacpp:prompt_tokens_total counter",
-        f"llamacpp:prompt_tokens_total {int(t * 300)}",
+        f"llamacpp:prompt_tokens_total {BASE_PROMPT_TOKENS + int(t * 300)}",
         "# HELP llamacpp:prompt_seconds_total Prompt process time in seconds.",
         "# TYPE llamacpp:prompt_seconds_total counter",
         f"llamacpp:prompt_seconds_total {t * 0.1:.3f}",
         "# HELP llamacpp:prompt_tokens_seconds Average prompt throughput in tokens/s.",
         "# TYPE llamacpp:prompt_tokens_seconds gauge",
-        f"llamacpp:prompt_tokens_seconds {3100.0 if t > 0 else 0.0}",
+        f"llamacpp:prompt_tokens_seconds {0.0 if ZERO_GAUGES else (3100.0 if t > 0 else 0.0)}",
         "# HELP llamacpp:tokens_predicted_total Number of generation tokens processed.",
         "# TYPE llamacpp:tokens_predicted_total counter",
-        f"llamacpp:tokens_predicted_total {int(t * 42)}",
+        f"llamacpp:tokens_predicted_total {BASE_PREDICTED_TOKENS + int(t * 42)}",
         "# HELP llamacpp:tokens_predicted_seconds_total Predict process time in seconds.",
         "# TYPE llamacpp:tokens_predicted_seconds_total counter",
         f"llamacpp:tokens_predicted_seconds_total {t:.3f}",
         "# HELP llamacpp:predicted_tokens_seconds Average generation throughput in tokens/s.",
         "# TYPE llamacpp:predicted_tokens_seconds gauge",
-        "llamacpp:predicted_tokens_seconds 43.5",
+        f"llamacpp:predicted_tokens_seconds {0.0 if ZERO_GAUGES else 43.5}",
         "# HELP llamacpp:requests_processing Number of requests processing.",
         "# TYPE llamacpp:requests_processing gauge",
         f"llamacpp:requests_processing {2 if BOTH_BUSY else 1}",
