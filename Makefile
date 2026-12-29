@@ -1,8 +1,13 @@
 CXX ?= g++
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra
-# -Wa,--noexecstack: the Alpine static libs record that assembler option in
-# their LTO objects; passing it at link time too keeps lto-wrapper quiet.
-LDFLAGS ?= -pthread -Wa,--noexecstack
+# -Wl,-z,noexecstack at link time (not -Wa,--noexecstack): the Alpine static
+# libs record that assembler option in their LTO objects; passing it via -Wa
+# makes lto-wrapper warn "Extra option to '-Xassembler'". The linker flag is
+# the canonical way and keeps lto-wrapper quiet.
+LDFLAGS ?= -pthread
+# No -Wa,--noexecstack at compile time: gcc passes it to lto-wrapper as an
+# extra '-Xassembler' option when LTO objects are linked, which triggers
+# "Extra option to '-Xassembler'". The link-time flag above is sufficient.
 
 # Build hardening (always on, on top of whatever CXXFLAGS/LDFLAGS the user
 # passes):
@@ -77,9 +82,12 @@ llama-stats-dynamic: $(STATS_SRC) $(LIB_SRC) $(LIB_HDR) $(STATS_HDR)
 
 dynamic: llama-tui-dynamic llama-stats-dynamic
 
-# Fetch the static libraries the HTTP layer links against (once).
+# Fetch the static libraries the HTTP layer links against (once), then scrub
+# the '-Xassembler --noexecstack' recorded in their fat-LTO objects so
+# lto-wrapper stays quiet at link time.
 deps:
 	sh scripts/fetch-deps.sh
+	sh scripts/scrub-lto-assembler-flags.sh
 
 clean:
 	rm -f llama-tui llama-tui-dynamic llama-stats llama-stats-dynamic

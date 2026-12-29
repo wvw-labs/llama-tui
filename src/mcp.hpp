@@ -86,6 +86,17 @@ const Server* find_server(const Config& cfg, const std::string& name);
 std::vector<mj::Value> list_tools(const Server& s, long timeout_sec,
                                   std::string& err);
 
+// skills/list (the skills extension) -> result.skills as a value array:
+// each entry an object with "uri", "frontmatter" {name, description} and
+// "resources" [{uri, digest, size}]. Empty array on failure (err set).
+mj::Value list_skills(const Server& s, long timeout_sec, std::string& err);
+
+// Any JSON-RPC request (skills/get, resources/read, ...): the response's
+// "result" value; empty object on transport/protocol failure (err set).
+mj::Value rpc_method(const Server& s, const std::string& method,
+                     const mj::Value& params, long timeout_sec,
+                     std::string& err);
+
 // tools/call -> the concatenated text content of the result. err set on
 // transport/protocol failure; an isError result is returned as plain text
 // (no err) so the model can see and react to it.

@@ -1058,6 +1058,12 @@ static void load_mcp_config(bool announce) {
     for (const auto& w : cfg.warnings) push_line("MCP: " + w, 33);
 }
 
+// Tool names the server's /tools provides; the client's own built-ins must
+// not shadow them (they would run via docker exec instead of POST /tools).
+static std::vector<std::string> g_server_tool_names;
+
+static bool server_provides_tool(const std::string& name);
+
 // Append the tools of all configured MCP servers to a list of OpenAI tool
 // definitions (named "<server>_<tool>", like llama.cpp's MCP tools).
 static void append_mcp_tools(std::vector<mj::Value>& defs) {
@@ -1066,6 +1072,23 @@ static void append_mcp_tools(std::vector<mj::Value>& defs) {
     std::vector<std::string> errors;
     auto ts = mcp::all_tool_definitions(cfg, g_tool_timeout.load(), errors);
     for (const auto& e : errors) push_line("MCP: " + e, 33);
+    // Collision check: a prefixed MCP tool name that matches a client
+    // built-in or a server /tools entry would be shadowed in dispatch.
+    for (auto& d : ts) {
+        const mj::Value* fn = d.find("function");
+        std::string pname =
+            (fn && fn->find("name")) ? fn->find("name")->as_string() : "";
+        if (pname.empty()) continue;
+        bool collides = false;
+        for (const char* n : builtin_tools::names()) {
+            if (pname == n) { collides = true; break; }
+        }
+        if (!collides && server_provides_tool(pname)) collides = true;
+        if (collides)
+            push_line("MCP: tool '" + pname +
+                          "' collides with '<server>_<tool>' name "
+                          "(MCP wins in dispatch)", 33);
+    }
     for (auto& d : ts) defs.push_back(d);
 }
 
@@ -1326,6 +1349,15 @@ struct ServerInfo {
     std::vector<mj::Value> tools;
 };
 
+// True when the server's /tools listed this tool name: such tools go through
+// POST /tools, not the client-side docker-exec built-ins.
+static bool server_provides_tool(const std::string& name) {
+    for (const auto& n : g_server_tool_names) {
+        if (n == name) return true;
+    }
+    return false;
+}
+
 // Talks to the server only; touches no global state (runs on the aux thread).
 static bool fetch_server_info(ServerInfo& si, std::string& err) {
     const std::string url = get_url();
@@ -1389,11 +1421,21 @@ static bool fetch_server_info(ServerInfo& si, std::string& err) {
     if (t.ok()) {
         try {
             mj::Value tv = mj::parse(t.body);
+            g_server_tool_names.clear();
             if (tv.is_array()) {
                 for (const auto& e : tv.arr) {
                     const mj::Value* def = e.find("definition");
                     if (!def || !def->is_object()) continue;
                     si.tools.push_back(*def);
+                    // Remember the tool name so call_tool can prefer POST
+                    // /tools over the client's docker-exec built-ins.
+                    if (const mj::Value* fn = def->find("function")) {
+                        if (const mj::Value* nm = fn->find("name")) {
+                            if (nm->is_string() && !nm->str.empty()) {
+                                g_server_tool_names.push_back(nm->str);
+                            }
+                        }
+                    }
                     // A tool that belongs to no MCP server is a built-in of
                     // the llama-server itself.
                     bool is_mcp = false;
@@ -1616,7 +1658,19 @@ static std::string call_tool(const std::string& url, const std::string& tool,
             }
         }
     }
-    if (!local_hit && builtin_tools::is_builtin(tool)) {
+    // MCP dispatch first: a prefixed MCP tool must never be silently
+    // shadowed by a same-named client built-in.
+    mcp::Server mcp_srv;
+    if (!local_hit && mcp_server_for_tool(tool, mcp_srv)) {
+        // A tool of an MCP server from mcp.json: JSON-RPC to the server
+        // (stdio: fresh docker container per call; http: streamable HTTP).
+        std::string bare = tool.substr(mcp_srv.name.size() + 1);
+        std::string merr;
+        std::string r = mcp::call_tool(mcp_srv, bare, params, g_tool_timeout.load(), merr);
+        result = merr.empty() ? r : ("Tool call failed: " + merr);
+        local_hit = true;
+    }
+    if (!local_hit && builtin_tools::is_builtin(tool) && !server_provides_tool(tool)) {
         // A built-in tool offered by the client: runs per call inside the
         // docker container (docker exec), never directly on the host. The
         // TOOL_OUTPUT_KB cap also limits the content write_file/edit_file
@@ -1626,16 +1680,6 @@ static std::string call_tool(const std::string& url, const std::string& tool,
         std::string r = builtin_tools::exec(tool, params, g_tool_timeout.load(),
                                             wkb > 0 ? (size_t)wkb * 1024 : 0, berr);
         result = berr.empty() ? r : ("Error: " + berr);
-        local_hit = true;
-    }
-    mcp::Server mcp_srv;
-    if (!local_hit && mcp_server_for_tool(tool, mcp_srv)) {
-        // A tool of an MCP server from mcp.json: JSON-RPC to the server
-        // (stdio: fresh docker container per call; http: streamable HTTP).
-        std::string bare = tool.substr(mcp_srv.name.size() + 1);
-        std::string merr;
-        std::string r = mcp::call_tool(mcp_srv, bare, params, g_tool_timeout.load(), merr);
-        result = merr.empty() ? r : ("Tool call failed: " + merr);
         local_hit = true;
     }
     if (!local_hit) {
@@ -1756,9 +1800,20 @@ static std::string mcp_server_of(const mj::Value& e) {
     std::string type = e.find("type") ? e.find("type")->as_string() : "";
     if (type != "mcp") return "";
     std::string name = e.find("tool") ? e.find("tool")->as_string() : "";
-    size_t us = name.find('_');
-    if (us != std::string::npos && us > 0) return name.substr(0, us);
-    return "(unknown)"; // type "mcp" but no "<server>_<tool>" name to go by
+    // Prefix-scan over the real server names from mcp.json: the longest
+    // "<server>_" prefix wins (the old first-underscore guess broke on
+    // server names containing underscores).
+    mcp::Config cfg = mcp_config();
+    std::string best;
+    for (const auto& s : cfg.servers) {
+        std::string pfx = s.name + "_";
+        if (name.size() > pfx.size() && name.compare(0, pfx.size(), pfx) == 0 &&
+            pfx.size() > best.size()) {
+            best = pfx.substr(0, pfx.size() - 1);
+        }
+    }
+    if (!best.empty()) return best;
+    return "(unknown)"; // type "mcp" but no matching "<server>_" prefix
 }
 static void job_tools(const std::string& server, const std::string& tool) {
     HttpResult r = http_request(get_url() + "/tools", "GET", "", auth_headers(), g_http_timeout, is_aborted, kHttpJsonBodyCap);

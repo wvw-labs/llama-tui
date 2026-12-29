@@ -26,7 +26,7 @@ namespace {
 
 using mj::Value;
 
-const char* kProtocolVersion = "2024-11-05";
+const char* kProtocolVersion = "2026-07-28";
 
 // The one global docker setting (LLAMA_TUI_MCP_DOCKER): stdio servers run
 // per call via `docker exec -i <container> ...` inside this container.
@@ -239,6 +239,44 @@ Value init_params() {
     p["clientInfo"] = ci;
     return p;
 }
+
+// The params._meta envelope of the modern (rev 2026-07-28) connection: a
+// server that understands it treats the first request as opening the
+// session - no initialize handshake needed. Added to every request's params.
+mj::Value meta_envelope() {
+    Value ci = Value::mkObj();
+    ci["name"] = Value::mkStr("llama-tui");
+    ci["version"] = Value::mkStr("1.0");
+    Value m = Value::mkObj();
+    m["io.modelcontextprotocol/protocolVersion"] = Value::mkStr(kProtocolVersion);
+    m["io.modelcontextprotocol/clientInfo"] = ci;
+    m["io.modelcontextprotocol/clientCapabilities"] = Value::mkObj();
+    return m;
+}
+
+// params with the _meta envelope attached (the first request of a session).
+Value with_meta(Value params) {
+    if (!params.is_object()) params = Value::mkObj();
+    params["_meta"] = meta_envelope();
+    return params;
+}
+
+// True when an error from the modern first request hints that the server is
+// legacy (wants the initialize handshake): invalid request (-32600), auth
+// required (-32002) or unknown method (-32601), or a message mentioning
+// "initialize".
+bool looks_like_initialize_error(const std::string& err) {
+    if (err.find("MCP error -32600") == 0 ||
+        err.find("MCP error -32002") == 0 ||
+        err.find("MCP error -32601") == 0)
+        return true;
+    size_t p = err.find(": ");
+    std::string msg = (p == std::string::npos) ? err : err.substr(p + 2);
+    for (auto& c : msg) if (c >= 'A' && c <= 'Z') c += 32;
+    return msg.find("initialize") != std::string::npos;
+}
+
+
 
 // Pull the JSON-RPC response with id == want_id out of one JSON document
 // (a plain JSON-RPC response, or an SSE body holding several messages).
@@ -491,8 +529,17 @@ bool stdio_session(const Server& s, long timeout_sec,
     if (!spawn_stdio(s, p, err)) return false;
     bool ok = false;
     Value v;
-    if (write_line(p, mj::dump(rpc_request(1, "initialize", init_params())), err) &&
-        read_response(p, 1, timeout_sec, v, err)) {
+    std::string ferr;
+    // Modern first request: no initialize handshake, params carry _meta.
+    if (write_line(p, mj::dump(rpc_request(1, method, with_meta(params))), err) &&
+        read_response(p, 1, timeout_sec, v, ferr)) {
+        result = v;
+        ok = true;
+    } else if (!looks_like_initialize_error(ferr)) {
+        err = ferr; // a real failure - no fallback
+    } else if (write_line(p, mj::dump(rpc_request(1, "initialize", init_params())), err) &&
+               read_response(p, 1, timeout_sec, v, err)) {
+        // Legacy server: initialize -> initialized -> request (no _meta).
         if (write_line(p, mj::dump(rpc_notify("notifications/initialized")), err) &&
             write_line(p, mj::dump(rpc_request(2, method, params)), err) &&
             read_response(p, 2, timeout_sec, v, err)) {
@@ -548,6 +595,20 @@ bool http_session(const Server& s, long timeout_sec,
     for (const auto& h : s.headers) c.headers.push_back({h.first, h.second});
 
     Value v;
+    std::string ferr;
+    // Modern first request (params._meta opens the session). A JSON-RPC
+    // error on it only triggers the legacy fallback when it hints at the
+    // initialize handshake; transport errors are reported as-is.
+    if (c.post(mj::dump(rpc_request(1, method, with_meta(params))), v, ferr,
+               timeout_sec, true)) {
+        result = v;
+        return true;
+    }
+    if (!looks_like_initialize_error(ferr)) {
+        err = ferr;
+        return false;
+    }
+    // Legacy server: initialize -> initialized -> request (no _meta).
     if (!c.post(mj::dump(rpc_request(1, "initialize", init_params())), v, err,
                 timeout_sec, true)) {
         return false;
@@ -725,11 +786,20 @@ bool sse_session(const Server& s, long timeout_sec,
             }
             return true;
         };
-        if (post(mj::dump(rpc_request(1, "initialize", init_params())), true) &&
-            wait_msg(*st, 1, v, err, timeout_sec) &&
-            post(mj::dump(rpc_notify("notifications/initialized")), false) &&
-            post(mj::dump(rpc_request(2, method, params)), true) &&
-            wait_msg(*st, 2, v, err, timeout_sec)) {
+        // Modern first request (params._meta opens the session); a JSON-RPC
+        // error hinting at the handshake falls back to the legacy sequence.
+        std::string ferr;
+        if (post(mj::dump(rpc_request(1, method, with_meta(params))), true) &&
+            wait_msg(*st, 1, v, ferr, timeout_sec)) {
+            result = v;
+            ok = true;
+        } else if (!looks_like_initialize_error(ferr)) {
+            err = ferr;
+        } else if (post(mj::dump(rpc_request(1, "initialize", init_params())), true) &&
+                   wait_msg(*st, 1, v, err, timeout_sec) &&
+                   post(mj::dump(rpc_notify("notifications/initialized")), false) &&
+                   post(mj::dump(rpc_request(2, method, params)), true) &&
+                   wait_msg(*st, 2, v, err, timeout_sec)) {
             result = v;
             ok = true;
         }
@@ -748,17 +818,22 @@ bool sse_session(const Server& s, long timeout_sec,
 
 // ---------------------------------------------------------------- public API
 
+// One request over the server's transport (the session helpers attach the
+// _meta envelope to the first request themselves).
+bool rpc_call(const Server& s, long timeout_sec, const std::string& method,
+              const Value& params, Value& result, std::string& err) {
+    if (s.type == "stdio") {
+        return stdio_session(s, timeout_sec, method, params, result, err);
+    } else if (s.type == "sse") {
+        return sse_session(s, timeout_sec, method, params, result, err);
+    }
+    return http_session(s, timeout_sec, method, params, result, err);
+}
+
 std::vector<mj::Value> list_tools(const Server& s, long timeout_sec,
                                   std::string& err) {
     Value result;
-    bool ok;
-    if (s.type == "stdio") {
-        ok = stdio_session(s, timeout_sec, "tools/list", Value::mkObj(), result, err);
-    } else if (s.type == "sse") {
-        ok = sse_session(s, timeout_sec, "tools/list", Value::mkObj(), result, err);
-    } else {
-        ok = http_session(s, timeout_sec, "tools/list", Value::mkObj(), result, err);
-    }
+    bool ok = rpc_call(s, timeout_sec, "tools/list", Value::mkObj(), result, err);
     std::vector<mj::Value> tools;
     if (!ok) return tools;
     const Value* arr = result.find("result");
@@ -778,6 +853,23 @@ std::vector<mj::Value> list_tools(const Server& s, long timeout_sec,
     return tools;
 }
 
+// skills/list -> the server's skills (skills extension), each an object
+// with "uri", "frontmatter" {name, description} and "resources"
+// [{uri, digest, size}]. Empty on failure (err set).
+mj::Value list_skills(const Server& s, long timeout_sec, std::string& err) {
+    Value result;
+    if (!rpc_call(s, timeout_sec, "skills/list", Value::mkObj(), result, err)) {
+        return mj::Value::mkArr();
+    }
+    const Value* r = result.find("result");
+    if (r) r = r->find("skills");
+    if (!r || !r->is_array()) {
+        err = "skills/list returned no skills array";
+        return mj::Value::mkArr();
+    }
+    return *r;
+}
+
 std::string call_tool(const Server& s, const std::string& tool,
                       const mj::Value& params, long timeout_sec,
                       std::string& err) {
@@ -786,14 +878,7 @@ std::string call_tool(const Server& s, const std::string& tool,
     p["arguments"] = params.is_object() ? params : Value::mkObj();
 
     Value result;
-    bool ok;
-    if (s.type == "stdio") {
-        ok = stdio_session(s, timeout_sec, "tools/call", p, result, err);
-    } else if (s.type == "sse") {
-        ok = sse_session(s, timeout_sec, "tools/call", p, result, err);
-    } else {
-        ok = http_session(s, timeout_sec, "tools/call", p, result, err);
-    }
+    bool ok = rpc_call(s, timeout_sec, "tools/call", p, result, err);
     if (!ok) return {};
     const Value* r = result.find("result");
     if (!r) {
@@ -825,6 +910,20 @@ std::string call_tool(const Server& s, const std::string& tool,
     return text;
 }
 
+// One JSON-RPC call of any method (skills/get, resources/read, ...):
+// result -> the response's "result" value. err set on transport/protocol
+// failure.
+mj::Value rpc_method(const Server& s, const std::string& method,
+                     const mj::Value& params, long timeout_sec,
+                     std::string& err) {
+    Value result;
+    if (!rpc_call(s, timeout_sec, method, params, result, err)) {
+        return mj::Value::mkObj();
+    }
+    const Value* r = result.find("result");
+    return r ? *r : mj::Value::mkObj();
+}
+
 std::vector<mj::Value> all_tool_definitions(const Config& cfg, long timeout_sec,
                                             std::vector<std::string>& errors) {
     std::vector<mj::Value> defs;
@@ -835,7 +934,7 @@ std::vector<mj::Value> all_tool_definitions(const Config& cfg, long timeout_sec,
             errors.push_back(s.name + ": " + err);
             continue;
         }
-        for (const auto& t : tools) {
+        for (auto& t : tools) {
             std::string name = t.find("name") ? t.find("name")->as_string() : "";
             if (name.empty()) continue;
             Value fn = Value::mkObj();
