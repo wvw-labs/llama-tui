@@ -27,8 +27,12 @@ def main() -> int:
     checks = Checks()
 
     # --- 1. server-side context exhaustion -> trim + retry ----------------
+    # LLAMA_TUI_COMPACT_RESTART=0: this suite tests the mid-round trim+retry
+    # and the plain end-of-turn trimming; the session restart at the
+    # threshold is covered by tui_compact_restart_test.py.
     with Server("ctxexhaust_server.py") as url:
-        with TuiApp("llama-tui-dynamic", url=url, cols=COLS, rows=ROWS) as tui:
+        with TuiApp("llama-tui-dynamic", url=url, cols=COLS, rows=ROWS,
+                    env={"LLAMA_TUI_COMPACT_RESTART": "0"}) as tui:
             tui.pump(1.0)
             for _ in range(3):
                 tui.send_line(MSG)
@@ -45,7 +49,7 @@ def main() -> int:
     # --- 2. end-of-turn compaction with a tiny context --------------------
     with tempfile.TemporaryDirectory() as tmp:
         cap = os.path.join(tmp, "capture.jsonl")
-        env = {"CONTEXT_CAPTURE": cap}
+        env = {"CONTEXT_CAPTURE": cap, "LLAMA_TUI_COMPACT_RESTART": "0"}
         with Server("ctxtrim_server.py", env=env) as url:
             with TuiApp("llama-tui-dynamic", url=url, cols=COLS, rows=ROWS) as tui:
                 tui.pump(1.0)
