@@ -201,8 +201,8 @@ def main() -> int:
             checks.expect_in("built-ins: exec listed", "exec_shell_command [builtin]", text)
             checks.expect_in("built-ins: grep listed", "grep_search [builtin]", text)
             checks.expect_in("built-ins: get_info listed", "get_info [builtin]", text)
-            checks.expect_in("built-ins count (7 + read_image)",
-                             "built-in (8 tools)", text)
+            checks.expect_in("built-ins count (7 + read_image + 3 skills tools)",
+                             "built-in (11 tools)", text)
             checks.expect_in("exec: command asked", "command (string, required)", text)
             checks.expect_in("exec: optional timeout asked", "timeout (integer, optional)", text)
             checks.expect_in("exec: result", "builtin-works", text)

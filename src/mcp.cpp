@@ -12,6 +12,7 @@
 #include <deque>
 #include <fcntl.h>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <poll.h>
@@ -948,6 +949,77 @@ std::vector<mj::Value> all_tool_definitions(const Config& cfg, long timeout_sec,
         }
     }
     return defs;
+}
+
+// ---------------------------------------------------------------- SEP-2640
+//
+// Capability observation for the skills extension. Per the spec the client
+// issues skills/list only after observing the server's declaration, so this
+// probes server/discover, then initialize, and - for servers without either
+// surface - skills/list itself (-32601 = not declared). Cached per server
+// identity; /mcp reload clears the cache.
+namespace {
+    struct SkillsCap {
+        bool declared = false;
+        bool dir_read = false;
+    };
+    std::mutex g_skills_mtx;
+    std::map<std::string, SkillsCap> g_skills_cache;
+
+    std::string skills_cache_key(const Server& s) {
+        return s.name + "|" + s.type + "|" + s.url + "|" + s.command;
+    }
+
+    // capabilities.extensions["io.modelcontextprotocol/skills"] present?
+    bool caps_declare_skills(const Value& result, bool& dir_read) {
+        const Value* caps = result.find("capabilities");
+        if (!caps || !caps->is_object()) return false;
+        const Value* ex = caps->find("extensions");
+        if (!ex || !ex->is_object()) return false;
+        const Value* e = ex->find("io.modelcontextprotocol/skills");
+        if (!e || !e->is_object()) return false;
+        const Value* dr = e->find("directoryRead");
+        dir_read = dr && dr->is_bool() && dr->b;
+        return true;
+    }
+} // namespace
+
+bool skills_extension(const Server& s, long timeout_sec, bool& dir_read,
+                      std::string& err) {
+    dir_read = false;
+    err.clear();
+    {
+        std::lock_guard<std::mutex> l(g_skills_mtx);
+        auto it = g_skills_cache.find(skills_cache_key(s));
+        if (it != g_skills_cache.end()) {
+            dir_read = it->second.dir_read;
+            return it->second.declared;
+        }
+    }
+    SkillsCap cap;
+    std::string e;
+    Value r = rpc_method(s, "server/discover", Value::mkObj(), timeout_sec, e);
+    if (e.empty() && caps_declare_skills(r, cap.dir_read)) cap.declared = true;
+    if (!cap.declared) {
+        r = rpc_method(s, "initialize", Value::mkObj(), timeout_sec, e);
+        if (e.empty() && caps_declare_skills(r, cap.dir_read)) cap.declared = true;
+    }
+    if (!cap.declared) {
+        // No discover/initialize surface: probe skills/list directly.
+        Value arr = list_skills(s, timeout_sec, e);
+        if (e.empty()) cap.declared = true;
+    }
+    {
+        std::lock_guard<std::mutex> l(g_skills_mtx);
+        g_skills_cache[skills_cache_key(s)] = cap;
+    }
+    dir_read = cap.dir_read;
+    return cap.declared;
+}
+
+void clear_skills_cache() {
+    std::lock_guard<std::mutex> l(g_skills_mtx);
+    g_skills_cache.clear();
 }
 
 } // namespace mcp// debug

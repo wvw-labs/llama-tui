@@ -62,8 +62,8 @@ def main() -> int:
             tui.send_line("/tools")
             tui.pump(1.0)
             checks.expect_in("read_image listed as built-in", "read_image", tui.text)
-            checks.expect_in("built-in count includes read_image",
-                             "built-in (2 tools)", tui.text)
+            checks.expect_in("built-in count includes read_image + skills tools",
+                             "built-in (5 tools)", tui.text)
 
             # --- /img opens the selector over the CWD images only
             tui.send_line("/img")

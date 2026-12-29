@@ -91,6 +91,16 @@ std::vector<mj::Value> list_tools(const Server& s, long timeout_sec,
 // "resources" [{uri, digest, size}]. Empty array on failure (err set).
 mj::Value list_skills(const Server& s, long timeout_sec, std::string& err);
 
+// SEP-2640 capability observation: true when the server declares the
+// io.modelcontextprotocol/skills extension (in the capabilities of
+// server/discover or initialize; servers without either surface are probed
+// with skills/list, -32601 = not declared). dir_read receives the extension's
+// directoryRead setting (default false). Result is cached per server; call
+// clear_skills_cache() when the config is reloaded.
+bool skills_extension(const Server& s, long timeout_sec, bool& dir_read,
+                      std::string& err);
+void clear_skills_cache();
+
 // Any JSON-RPC request (skills/get, resources/read, ...): the response's
 // "result" value; empty object on transport/protocol failure (err set).
 mj::Value rpc_method(const Server& s, const std::string& method,

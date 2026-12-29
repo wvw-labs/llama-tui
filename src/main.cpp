@@ -1020,6 +1020,181 @@ static mj::Value make_read_image_tool() {
     return t;
 }
 
+// SEP-2640 skills over MCP: the client-injected loading tools. skills_list
+// merges the local .claude/skills with the skills/list entries of every MCP
+// server that declares the extension; skills_read loads one skill (local by
+// name, MCP by server+uri); skill_exec fetches a supporting file (a script)
+// via resources/read and runs it in the LLAMA_TUI_MCP_DOCKER container.
+static mj::Value make_skills_list_tool() {
+    mj::Value fn = mj::mkObj();
+    fn["name"] = mj::mkStr("skills_list");
+    fn["description"] = mj::mkStr(
+        "List the available skills (local .claude/skills plus the skills of "
+        "the MCP servers that serve them). Each entry shows name, description "
+        "and - for MCP skills - the server and the SKILL.md uri to load.");
+    mj::Value schema = mj::mkObj();
+    schema["type"] = mj::mkStr("object");
+    schema["properties"] = mj::mkObj();
+    fn["parameters"] = schema;
+    mj::Value t = mj::mkObj();
+    t["type"] = mj::mkStr("function");
+    t["function"] = fn;
+    return t;
+}
+
+static mj::Value make_skills_read_tool() {
+    mj::Value fn = mj::mkObj();
+    fn["name"] = mj::mkStr("skills_read");
+    fn["description"] = mj::mkStr(
+        "Load a skill's SKILL.md into context. Local skills: give \"name\". "
+        "MCP skills (SEP-2640): give \"server\" and \"uri\" (the SKILL.md uri "
+        "from skills_list) - or \"server\" and \"name\" to resolve the uri.");
+    mj::Value schema = mj::mkObj();
+    schema["type"] = mj::mkStr("object");
+    mj::Value props = mj::mkObj();
+    mj::Value p1 = mj::mkObj();
+    p1["type"] = mj::mkStr("string");
+    p1["description"] = mj::mkStr("Skill name (local skills). Optional when server+uri are given.");
+    props["name"] = p1;
+    mj::Value p2 = mj::mkObj();
+    p2["type"] = mj::mkStr("string");
+    p2["description"] = mj::mkStr("MCP server name (from skills_list) for MCP skills.");
+    props["server"] = p2;
+    mj::Value p3 = mj::mkObj();
+    p3["type"] = mj::mkStr("string");
+    p3["description"] = mj::mkStr("Resource uri of the SKILL.md (MCP skills). Alternative to server+name.");
+    props["uri"] = p3;
+    schema["properties"] = props;
+    fn["parameters"] = schema;
+    mj::Value t = mj::mkObj();
+    t["type"] = mj::mkStr("function");
+    t["function"] = fn;
+    return t;
+}
+
+static mj::Value make_skill_exec_tool() {
+    mj::Value fn = mj::mkObj();
+    fn["name"] = mj::mkStr("skill_exec");
+    fn["description"] = mj::mkStr(
+        "Fetch a file of an MCP-served skill (SEP-2640 resources/read, e.g. a "
+        "script under scripts/) and run it inside the LLAMA_TUI_MCP_DOCKER "
+        "container with sh; the script is fed via stdin, \"args\" become $@.");
+    mj::Value schema = mj::mkObj();
+    schema["type"] = mj::mkStr("object");
+    mj::Value props = mj::mkObj();
+    mj::Value p1 = mj::mkObj();
+    p1["type"] = mj::mkStr("string");
+    p1["description"] = mj::mkStr("MCP server name serving the skill.");
+    props["server"] = p1;
+    mj::Value p2 = mj::mkObj();
+    p2["type"] = mj::mkStr("string");
+    p2["description"] = mj::mkStr("Resource uri of the file, e.g. skill://hello/scripts/hello.sh.");
+    props["uri"] = p2;
+    mj::Value p3 = mj::mkObj();
+    p3["type"] = mj::mkStr("array");
+    mj::Value p3s = mj::mkObj();
+    p3s["type"] = mj::mkStr("string");
+    p3["items"] = p3s;
+    p3["description"] = mj::mkStr("Arguments passed to the script as $1, $2, ...");
+    props["args"] = p3;
+    schema["properties"] = props;
+    mj::Value req = mj::mkArr();
+    req.push(mj::mkStr("server"));
+    req.push(mj::mkStr("uri"));
+    schema["required"] = req;
+    fn["parameters"] = schema;
+    mj::Value t = mj::mkObj();
+    t["type"] = mj::mkStr("function");
+    t["function"] = fn;
+    return t;
+}
+
+// One skill of an MCP server's skills/list: identity is server + uri, never
+// the name (names collide across origins).
+struct McpSkill {
+    std::string server, uri, name, description;
+    std::vector<std::string> files; // the entry's resources (scripts, refs, ...)
+};
+
+// The registry: metadata only (frontmatter from skills/list, no file fetches
+// - per SEP-2640 the host reads files only when a skill is loaded).
+static std::vector<McpSkill> mcp_skills_registry() {
+    std::vector<McpSkill> out;
+    mcp::Config cfg = mcp_config();
+    for (const auto& s : cfg.servers) {
+        bool dir_read = false;
+        std::string err;
+        if (!mcp::skills_extension(s, g_tool_timeout.load(), dir_read, err)) continue;
+        mj::Value arr = mcp::list_skills(s, g_tool_timeout.load(), err);
+        if (!err.empty() || !arr.is_array()) continue;
+        for (const auto& e : arr.arr) {
+            if (!e.is_object()) continue;
+            McpSkill k;
+            k.server = s.name;
+            k.uri = e.find("uri") ? e.find("uri")->as_string() : "";
+            if (const mj::Value* fm = e.find("frontmatter")) {
+                k.name = fm->find("name") ? fm->find("name")->as_string() : "";
+                k.description = fm->find("description") ? fm->find("description")->as_string() : "";
+            }
+            if (k.name.empty()) {
+                // fall back to the skill path: the name is the segment before
+                // the trailing file ("skill://acme/billing/refunds/SKILL.md"
+                // -> "refunds")
+                std::string path = k.uri;
+                size_t scheme = path.find("://");
+                if (scheme != std::string::npos) path = path.substr(scheme + 3);
+                size_t last = path.rfind('/');
+                if (last != std::string::npos) path = path.substr(0, last);
+                size_t prev = path.rfind('/');
+                k.name = prev == std::string::npos ? path : path.substr(prev + 1);
+            }
+            // the entry's resources (SEP-2640 skills/list): the files the
+            // model can load/run without a directory/read round trip
+            if (const mj::Value* res = e.find("resources")) {
+                if (res->is_array()) {
+                    for (const auto& r : res->arr) {
+                        if (const mj::Value* ru = r.find("uri")) {
+                            if (ru->is_string()) k.files.push_back(ru->str);
+                        }
+                    }
+                }
+            }
+            out.push_back(k);
+        }
+    }
+    return out;
+}
+
+// The configured MCP server by name, or false.
+static bool mcp_server_by_name(const std::string& name, mcp::Server& out) {
+    mcp::Config cfg = mcp_config();
+    const mcp::Server* s = mcp::find_server(cfg, name);
+    if (!s) return false;
+    out = *s;
+    return true;
+}
+
+// resources/read on an MCP server: the concatenated text of result.contents.
+static std::string mcp_resource_read(const mcp::Server& s, const std::string& uri,
+                                     std::string& err) {
+    mj::Value p = mj::mkObj();
+    p["uri"] = mj::mkStr(uri);
+    mj::Value r = mcp::rpc_method(s, "resources/read", p, g_tool_timeout.load(), err);
+    if (!err.empty()) return "";
+    const mj::Value* contents = r.find("contents");
+    if (!contents || !contents->is_array()) {
+        err = "resources/read returned no contents array";
+        return "";
+    }
+    std::string out;
+    for (const auto& c : contents->arr) {
+        if (const mj::Value* t = c.find("text")) {
+            if (t->is_string()) out += t->str;
+        }
+    }
+    return out;
+}
+
 static bool tools_have_name(const std::vector<mj::Value>& tools, const std::string& name) {
     for (const auto& t : tools) {
         if (const mj::Value* fn = t.find("function")) {
@@ -1038,6 +1213,7 @@ static bool tools_have_name(const std::vector<mj::Value>& tools, const std::stri
 static void load_mcp_config(bool announce) {
     const char* env = std::getenv("LLAMA_TUI_MCP_CONFIG");
     mcp::Config cfg = mcp::load_config(env ? env : "");
+    mcp::clear_skills_cache(); // capability declarations belong to the old config
     {
         std::lock_guard<std::mutex> l(g_mcp_mtx);
         g_mcp = cfg;
@@ -1460,6 +1636,14 @@ static bool fetch_server_info(ServerInfo& si, std::string& err) {
     // The client injects read_image into every tool list (like the client-side
     // skills): it is answered locally, no server support needed.
     if (!tools_have_name(si.tools, "read_image")) si.tools.push_back(make_read_image_tool());
+    // SEP-2640 skills loading tools: injected when the server offers none of
+    // its own (the server's skills_list/skills_read keep priority - call_tool
+    // dispatches both paths identically).
+    if (!tools_have_name(si.tools, "skills_list") &&
+        !tools_have_name(si.tools, "list")) si.tools.push_back(make_skills_list_tool());
+    if (!tools_have_name(si.tools, "skills_read") &&
+        !tools_have_name(si.tools, "read")) si.tools.push_back(make_skills_read_tool());
+    if (!tools_have_name(si.tools, "skill_exec")) si.tools.push_back(make_skill_exec_tool());
     // Plus the tools of the MCP servers from mcp.json (client-side MCP).
     append_mcp_tools(si.tools);
     return true;
@@ -1657,6 +1841,104 @@ static std::string call_tool(const std::string& url, const std::string& tool,
                 break;
             }
         }
+        // SEP-2640: MCP-served skills load via resources/read on the origin
+        // server (server + uri, or server + name resolved through skills/list).
+        if (!local_hit) {
+            std::string srv, uri, name;
+            if (const mj::Value* v = params.find("server")) srv = v->as_string();
+            if (const mj::Value* v = params.find("uri")) uri = v->as_string();
+            if (const mj::Value* v = params.find("name")) name = v->as_string();
+            if (!srv.empty()) {
+                mcp::Server ms;
+                if (!mcp_server_by_name(srv, ms)) {
+                    result = "Error: unknown MCP server '" + srv + "'.";
+                } else {
+                    bool dir_read = false;
+                    std::string err;
+                    if (!mcp::skills_extension(ms, g_tool_timeout.load(), dir_read, err)) {
+                        result = "Error: MCP server '" + srv +
+                                 "' does not declare the skills extension.";
+                    } else if (uri.empty()) {
+                        // resolve the name through the server's skills/list
+                        std::string lerr;
+                        mj::Value arr = mcp::list_skills(ms, g_tool_timeout.load(), lerr);
+                        bool found = false;
+                        if (!lerr.empty()) {
+                            result = "Error: skills/list: " + lerr;
+                        } else if (arr.is_array()) {
+                            for (const auto& e : arr.arr) {
+                                const mj::Value* fm = e.find("frontmatter");
+                                std::string en = fm && fm->find("name") ? fm->find("name")->as_string() : "";
+                                if (en == name) {
+                                    uri = e.find("uri") ? e.find("uri")->as_string() : "";
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!found && result.empty()) {
+                            result = "Error: no skill named '" + name +
+                                     "' on MCP server '" + srv + "'.";
+                        }
+                    }
+                    if (result.empty() && !uri.empty()) {
+                        std::string rerr;
+                        std::string content = mcp_resource_read(ms, uri, rerr);
+                        result = rerr.empty() ? content
+                                              : "Error: resources/read: " + rerr;
+                    }
+                }
+                local_hit = true;
+            }
+        }
+    }
+    // skill_exec: fetch a supporting file (script) via resources/read and run
+    // it in the container - the script goes through stdin, args become $@.
+    if (tool == "skill_exec" && params.is_object()) {
+        std::string srv, uri;
+        if (const mj::Value* v = params.find("server")) srv = v->as_string();
+        if (const mj::Value* v = params.find("uri")) uri = v->as_string();
+        std::vector<std::string> args;
+        if (const mj::Value* v = params.find("args")) {
+            if (v->is_array()) {
+                for (const auto& a : v->arr) args.push_back(a.as_string());
+            }
+        }
+        if (srv.empty() || uri.empty()) {
+            result = "Error: skill_exec needs \"server\" and \"uri\".";
+        } else {
+            mcp::Server ms;
+            if (!mcp_server_by_name(srv, ms)) {
+                result = "Error: unknown MCP server '" + srv + "'.";
+            } else {
+                bool dir_read = false;
+                std::string err;
+                if (!mcp::skills_extension(ms, g_tool_timeout.load(), dir_read, err)) {
+                    result = "Error: MCP server '" + srv +
+                             "' does not declare the skills extension.";
+                } else {
+                    std::string script = mcp_resource_read(ms, uri, err);
+                    if (!err.empty()) {
+                        result = "Error: resources/read: " + err;
+                    } else {
+                        std::vector<std::string> argv = {"sh", "-s"};
+                        for (const auto& a : args) argv.push_back(a);
+                        builtin_tools::CapResult cr =
+                            builtin_tools::run_in_container(argv, script,
+                                                            g_tool_timeout.load());
+                        if (!cr.err.empty()) {
+                            result = "Error: " + cr.err;
+                        } else {
+                            result = cr.out;
+                            if (cr.status != 0) {
+                                result += "\n(exit status " + std::to_string(cr.status) + ")";
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        local_hit = true;
     }
     // MCP dispatch first: a prefixed MCP tool must never be silently
     // shadowed by a same-named client built-in.
@@ -1710,6 +1992,21 @@ static std::string call_tool(const std::string& url, const std::string& tool,
         if (!local.empty()) {
             if (!result.empty()) result += "\n\n";
             result += local;
+        }
+        // SEP-2640: MCP-served skills join the listing (metadata only).
+        auto reg = mcp_skills_registry();
+        if (!reg.empty()) {
+            if (!result.empty()) result += "\n\n";
+            result += "MCP skills (SEP-2640):\n";
+            for (const auto& k : reg) {
+                result += "  " + k.name + " (" + k.server + ") " + k.uri;
+                if (!k.description.empty()) result += " - " + k.description;
+                result += "\n";
+                for (const auto& f : k.files) {
+                    if (f == k.uri) continue; // the SKILL.md itself is shown above
+                    result += "    " + f + "\n";
+                }
+            }
         }
     }
     // Cap the result every tool may return (built-ins, MCP, server tools).
@@ -1906,6 +2203,27 @@ static void job_tools(const std::string& server, const std::string& tool) {
             read_image_entry["definition"] = make_read_image_tool();
         }
         builtin.push_back(&read_image_entry);
+        // The client-injected SEP-2640 skills tools belong to the built-in
+        // group too (they are answered client-side, see call_tool).
+        static mj::Value skills_list_entry, skills_read_entry, skill_exec_entry;
+        if (!skills_list_entry.is_object()) {
+            skills_list_entry = mj::mkObj();
+            skills_list_entry["tool"] = mj::mkStr("skills_list");
+            skills_list_entry["definition"] = make_skills_list_tool();
+        }
+        if (!skills_read_entry.is_object()) {
+            skills_read_entry = mj::mkObj();
+            skills_read_entry["tool"] = mj::mkStr("skills_read");
+            skills_read_entry["definition"] = make_skills_read_tool();
+        }
+        if (!skill_exec_entry.is_object()) {
+            skill_exec_entry = mj::mkObj();
+            skill_exec_entry["tool"] = mj::mkStr("skill_exec");
+            skill_exec_entry["definition"] = make_skill_exec_tool();
+        }
+        builtin.push_back(&skills_list_entry);
+        builtin.push_back(&skills_read_entry);
+        builtin.push_back(&skill_exec_entry);
 
         if (server.empty()) {
             // Built-in tools first (the tools llama-server offers without any

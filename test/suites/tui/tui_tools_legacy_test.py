@@ -48,7 +48,7 @@ def main() -> int:
         checks.expect_in("skills listed", "skills (1 tool)", top_clean)
         checks.expect_in("llms listed", "llms (1 tool)", top_clean)
         checks.expect_in("lightpanda listed", "lightpanda (2 tools)", top_clean)
-        checks.expect_in("built-in listed separately", "built-in (3 tools):", top_clean)
+        checks.expect_in("built-in listed separately", "built-in (6 tools):", top_clean)
         checks.check("built-in before MCP servers",
                      top_clean.find("built-in") < top_clean.find("MCP servers"))
         checks.expect_not_in("mcp tools not in built-in",
