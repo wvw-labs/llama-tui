@@ -35,6 +35,7 @@ TUI_SUITES = [
     "suites/tui/tui_tools_format_test.py",
     "suites/tui/tui_tools_call_test.py",
     "suites/tui/tui_tools_legacy_test.py",
+    "suites/tui/tui_auth_test.py",
     "suites/tui/tui_mcp_test.py",
     "suites/tui/tui_builtin_tools_test.py",
     "suites/tui/tui_skills_test.py",
@@ -58,6 +59,10 @@ STATS_SUITES = [
     "suites/stats/live_stats_test.py",
     "suites/stats/stats_layout_test.py",
     "suites/stats/stats_pty_test.py",
+]
+# Unit tests (compile small C++ harnesses against src/, no pty needed).
+UNIT_SUITES = [
+    "suites/unit/json_test.py",
 ]
 LIVE_SUITE = "suites/tui/live_server_test.py"
 STRESS = "suites/tui/stress_pty_test.py"  # informational measurement, not pass/fail
@@ -106,7 +111,7 @@ def main() -> int:
 
     failed = []
     skipped = []
-    for rel in TUI_SUITES + STATS_SUITES:
+    for rel in UNIT_SUITES + TUI_SUITES + STATS_SUITES:
         skip, bad = run_suite(rel)
         if skip:
             skipped.append(rel)

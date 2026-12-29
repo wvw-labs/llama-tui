@@ -26,6 +26,9 @@ jobs:
       - name: Build image (Dockerfile = build pipeline)
         run: docker build -t llama-tui .
 
+      - name: Run the test suite (Docker test stage)
+        run: docker build --target test -t llama-tui-test .
+
       - name: Extract static binaries from the runtime image
         if: startsWith(github.ref, 'refs/tags/')
         run: |

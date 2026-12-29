@@ -244,8 +244,8 @@ A prebuilt `.deps/` in the build context is reused by `make deps` (idempotent),
 so repeat builds skip the dependency fetch. `.dockerignore` keeps `.deps/`
 and drops binaries, screenshots and `__pycache__` from the context.
 
-GitHub Actions (`.github/workflows/build.yml`) builds the image on every
-push/PR; a `v*` tag additionally extracts the static binaries from the image
+GitHub Actions (`.github/workflows/build.yml`) builds the image **and runs the
+full test suite** (Docker `test` stage) on every push/PR; a `v*` tag additionally extracts the static binaries from the image
 into `llama-tui-linux-x86_64.zip` (binaries + LICENSE + README + sha256) and
 attaches it to a GitHub Release.
 
@@ -458,6 +458,8 @@ LLAMA_LIVE_URL=http://myhost:8080 make test
 | `suites/tui/tui_tools_format_test.py` | `/tools` output: descriptions cut to 2 lines, ellipsised, no dangling dash |
 | `suites/tui/tui_tools_call_test.py` | `/tools` grouping (servers → tools) and direct tool calls with parameter prompts |
 | `suites/tui/tui_tools_legacy_test.py` | `/tools` on older llama.cpp builds without the `mcp_server` field (servers derived from `<server>_<tool>` names) |
+| `suites/tui/tui_auth_test.py` | API key: 401 without it, `LLAMA_TUI_API_KEY` and `/set API_KEY=...` + reconnect work, chat stream authenticated |
+| `suites/unit/json_test.py` | unit tests for the hand-rolled JSON parser/serializer: escapes, surrogates, NUL/control chars, invalid UTF-8, depth/node caps, fuzz |
 | `suites/tui/tui_mcp_test.py` | client-side MCP via `mcp.json`: http (streamable HTTP, incl. `isError` results), sse (HTTP+SSE transport, type inferred from the `/sse` URL and explicit `"type": "sse"`), stdio servers (per-call `docker exec` in the `LLAMA_TUI_MCP_DOCKER` container with a fake docker – incl. `-e` env passthrough – and the refusal without it), invalid configs (parse error, missing `mcpServers`, stdio without `command`, http without `url`, unknown type), the config merge (home + project + `LLAMA_TUI_MCP_CONFIG`, later files override duplicates with a warning, `./.mcp.json` accepted), `./.env` feeding `LLAMA_TUI_MCP_DOCKER`, `/clear` reinstating the servers, tool lists merged into `/tools`, direct calls, `/mcp`, `/mcp reload` |
 | `suites/tui/tui_builtin_tools_test.py` | the client's own built-ins when the server offers none: `read_file`/`write_file`/`edit_file`/`exec_shell_command`/`file_glob_search`/`grep_search`/`get_info`, all executed via `docker exec` in the container |
 | `suites/tui/tui_skills_test.py` | client-side skills: `.claude/skills` merge into list result, read from disk first, server fallback |

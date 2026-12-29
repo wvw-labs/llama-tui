@@ -33,6 +33,12 @@ COPY . .
 
 RUN make deps && make -j"$(nproc)" release
 
+# Test stage: runs the whole suite (make test) in the build environment.
+# CI builds --target test so a red suite fails the pipeline.
+FROM build AS test
+RUN apk add --no-cache python3
+RUN make test
+
 # Runtime image: the binaries are static (no runtime libs needed); only the
 # CA bundle is required for https:// (statically linked OpenSSL).
 FROM alpine:3.25

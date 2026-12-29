@@ -1813,7 +1813,12 @@ static std::string mcp_server_of(const mj::Value& e) {
         }
     }
     if (!best.empty()) return best;
-    return "(unknown)"; // type "mcp" but no matching "<server>_" prefix
+    // No mcp.json names to match against (or none configured - the common case
+    // for old llama.cpp builds): fall back to the first-underscore prefix, the
+    // naming convention those builds use.
+    size_t u = name.find('_');
+    if (u > 0 && u + 1 < name.size()) return name.substr(0, u);
+    return "(unknown)"; // type "mcp" but no "<server>_" prefix at all
 }
 static void job_tools(const std::string& server, const std::string& tool) {
     HttpResult r = http_request(get_url() + "/tools", "GET", "", auth_headers(), g_http_timeout, is_aborted, kHttpJsonBodyCap);
