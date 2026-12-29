@@ -30,6 +30,7 @@
 
 #include "json.hpp"
 #include "http.hpp"
+#include "log.hpp"
 #include "sanitize.hpp"
 #include "skills.hpp"
 #include "mcp.hpp"
@@ -1214,6 +1215,8 @@ static void load_mcp_config(bool announce) {
     const char* env = std::getenv("LLAMA_TUI_MCP_CONFIG");
     mcp::Config cfg = mcp::load_config(env ? env : "");
     mcp::clear_skills_cache(); // capability declarations belong to the old config
+    L_INFO("mcp: %zu server(s) from %s", cfg.servers.size(), cfg.path.c_str());
+    for (const auto& w : cfg.warnings) L_WARN("mcp: %s", w.c_str());
     {
         std::lock_guard<std::mutex> l(g_mcp_mtx);
         g_mcp = cfg;
@@ -1670,6 +1673,9 @@ static void connect_job(bool startup) {
     }
     g_connecting = false;
     if (ok) {
+        L_INFO("connected: url=%s build=%s slots=%d n_ctx=%d tools=%zu",
+               get_url().c_str(), si.build_info.c_str(), si.total_slots,
+               si.n_ctx, si.tools.size());
         // model and tool count are already in the top bar -> only add the rest here
         push_line("Connected: " + get_url() +
         (!si.build_info.empty() ? (" · build " + si.build_info) : "") +
@@ -1679,6 +1685,7 @@ static void connect_job(bool startup) {
             " models - using " + si.model_short, 33);
         if (startup) push_line("/help for commands · ENTER send · CTRL+C abort · /quit exit", 90);
     } else {
+        L_ERROR("connection failed: %s", err.c_str());
         push_line("Connection failed: " + err, 31);
         if (startup) {
             push_line("Is llama-server running? Set the URL via LLAMA_TUI_URL, then /connect.", 90);
@@ -1794,6 +1801,7 @@ static const size_t kToolResultCap = 32u * 1024 * 1024;
 static std::string call_tool(const std::string& url, const std::string& tool,
                              const mj::Value& params,
                              std::vector<mj::Value>* images = nullptr) {
+    long long t0 = now_ms();
     std::string result;
     bool local_hit = false;
     // read_image is answered client-side: load the file from the CWD and
@@ -2015,6 +2023,8 @@ static std::string call_tool(const std::string& url, const std::string& tool,
         result = utf8_truncate(result, (size_t)(cap_kb * 1024)) +
                  " ... (truncated to " + std::to_string(cap_kb) + " KB)";
     }
+    L_INFO("tool: %s params=%zuB result=%zuB %lldms",
+           tool.c_str(), mj::dump(params).size(), result.size(), now_ms() - t0);
     return result;
 }
 
@@ -2869,6 +2879,7 @@ static void run_chat_turn() {
         std::lock_guard<std::mutex> l(g_msg_mtx);
         msgs = g_messages; // includes the user message that started this turn
     }
+    L_INFO("turn start: messages=%zu", msgs.size());
     size_t base = msgs.size();      // index of this turn's first message (moves when trimmed)
     bool completed = false;
     std::string fail_reason;
@@ -2906,6 +2917,7 @@ static void run_chat_turn() {
         loop_guard.reset(); // fresh window for every round
         if (g_abort.load()) { fail_reason = "aborted"; break; }
         if (round > g_max_tool_rounds) {
+            L_WARN("tool round limit (%d) reached - stopping", g_max_tool_rounds.load());
             push_event({"info", "Tool round limit (" + std::to_string(g_max_tool_rounds) +
                 ") reached - stopping."});
             // keep the history well-formed: it has to end with an assistant message
@@ -2929,7 +2941,8 @@ static void run_chat_turn() {
             if (removed > 0) {
                 if (new_count > msgs.size()) new_count = msgs.size();
                 base = msgs.size() - new_count;
-                push_event({"info", "Context pressure - dropped " + std::to_string(removed) +
+                L_INFO("context pressure: dropped %zu messages mid-turn", removed);
+            push_event({"info", "Context pressure - dropped " + std::to_string(removed) +
                     " older messages mid-turn."});
             }
         }
@@ -3181,6 +3194,8 @@ static void run_chat_turn() {
                 }
                 std::string why = err.empty() ? ("HTTP " + std::to_string(status))
                                               : utf8_truncate(err, 160);
+                L_WARN("bad request: dropped newest message (retry %d/8): %s",
+                       req_drops, why.c_str());
                 push_event({"info", "Server rejected the request (" + why +
                     ") - dropped the newest message, retrying (" +
                     std::to_string(req_drops) + "/8)."});
@@ -3332,6 +3347,9 @@ static void run_chat_turn() {
         if (tps <= 0 && turn_last_chunk_ms > turn_first_chunk_ms) {
             tps = (double)tokens * 1000.0 / (double)(turn_last_chunk_ms - turn_first_chunk_ms);
         }
+        L_INFO("turn end: completed=%d reason=%s tokens=%lld prompt_tokens=%lld chunks=%llu tps=%.1f",
+               completed ? 1 : 0, fail_reason.c_str(), tokens, turn_prompt_tokens,
+               turn_chunks, tps);
         std::string s = "last: " + std::to_string(tokens) + " tok";
         if (tps > 0) {
             char buf[32];
@@ -4762,6 +4780,9 @@ static void print_usage() {
         "                        response streams to stdout (tool progress to stderr)\n"
         "  --load PATH           resume a session: load a /save state file (.json) or\n"
         "                        a markdown chat export before the first turn\n"
+        "  -v, -vv, -vvv         log verbosity: -v DEBUG, -vv TRACE, -vvv TRACE + wire\n"
+        "                        dump (default INFO); LLAMA_TUI_LOG=<path|stderr|\n"
+        "                        syslog|off> picks the sink (default: the state dir)\n"
         "\n"
         "Example (agent loop as a shell primitive):\n"
         "\n"
@@ -4771,6 +4792,10 @@ static void print_usage() {
         "  LLAMA_TUI_URL=             llama.cpp server (http:// or https://), default: http://127.0.0.1:8080\n"
         "                             Option overrides this!\n"
         "  LLAMA_TUI_API_KEY=         API-Key if needed\n"
+        "  LLAMA_TUI_LOG=            log sink: path, \"stderr\", \"syslog\" or \"off\"\n"
+        "                            (default: $XDG_STATE_HOME/llama-tui/llama-tui.log)\n"
+        "  LLAMA_TUI_LOG_LEVEL=      ERROR/WARN/INFO/DEBUG/TRACE (default INFO;\n"
+        "                            the -v flags override)\n"
         "  LLAMA_TUI_HTTP_TIMEOUT=    info fetch timeout in s (default 10)\n"
         "  LLAMA_TUI_TOOL_TIMEOUT=    tool execution timeout in s (default 120)\n"
         "  LLAMA_TUI_TOOL_READ_KB=    max size of a tool result in KB - read_file,\n"
@@ -4898,6 +4923,7 @@ static int run_headless(const std::string& prompt, const std::string& load_path)
     ServerInfo si;
     std::string err;
     if (!fetch_server_info(si, err)) {
+        L_ERROR("headless connection failed: %s", err.c_str());
         fprintf(stderr, "llama-tui: connection failed: %s\n", err.c_str());
         return 1;
     }
@@ -5023,6 +5049,7 @@ int main(int argc, char** argv) {
     bool have_url_arg = false;
     std::string headless_prompt;   // -p PROMPT
     std::string load_path;         // --load PATH
+    int verbosity = 0;             // -v count
     for (int i = 1; i < argc; i++) {
         if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
             print_usage();
@@ -5047,6 +5074,9 @@ int main(int argc, char** argv) {
             load_path = argv[++i];
             continue;
         }
+        if (std::strcmp(argv[i], "-v") == 0) { verbosity = 1; continue; }
+        if (std::strcmp(argv[i], "-vv") == 0) { verbosity = 2; continue; }
+        if (std::strcmp(argv[i], "-vvv") == 0) { verbosity = 3; continue; }
         if (argv[i][0] == '-' && argv[i][1] != '\0') {
             fprintf(stderr, "Unknown option: %s (see --help)\n", argv[i]);
             return 2;
@@ -5057,6 +5087,20 @@ int main(int argc, char** argv) {
         }
         g_url = argv[i];
         have_url_arg = true;
+    }
+    // Logging: sink from LLAMA_TUI_LOG (path/stderr/syslog/off), level from
+    // -v/-vv/-vvv (default INFO), LLAMA_TUI_LOG_LEVEL as the env fallback.
+    {
+        log_::Level lvl = log_::INFO;
+        if (const char* lv = std::getenv("LLAMA_TUI_LOG_LEVEL")) lvl = log_::parse_level(lv);
+        if (verbosity == 1) lvl = log_::DEBUG;
+        if (verbosity >= 2) lvl = log_::TRACE;
+        const char* dest = std::getenv("LLAMA_TUI_LOG");
+        log_::init(dest ? dest : "", lvl);
+        char cwd[4096];
+        L_INFO("startup: url=%s cwd=%s verbosity=%d level=%s",
+               g_url.c_str(), getcwd(cwd, sizeof(cwd)) ? cwd : "?",
+               verbosity, log_::level_name(lvl));
     }
     // remove trailing slash
     while (g_url.size() > 1 && g_url.back() == '/') g_url.pop_back();

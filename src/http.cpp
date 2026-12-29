@@ -4,6 +4,7 @@
 // dependency. libcurl handles TLS, chunked transfer and content-encoding
 // (gzip/br/zstd) transparently.
 #include "http.hpp"
+#include "log.hpp"
 
 #include <curl/curl.h>
 
@@ -176,6 +177,7 @@ namespace {
                 c.done = true;
                 break;
             }
+            L_TRACE("sse data: %s", payload.size() > 200 ? payload.substr(0, 200).c_str() : payload.c_str());
             (*c.on_event)(payload);
         }
         c.dec.erase(0, start);
@@ -340,10 +342,16 @@ HttpResult http_request(const std::string& url, const std::string& method,
         curl_easy_setopt(raw, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body.size());
     }
 
+    long long t0 = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::system_clock::now().time_since_epoch()).count();
     CURLcode rc = curl_easy_perform(raw);
     long status = 0;
     curl_easy_getinfo(raw, CURLINFO_RESPONSE_CODE, &status);
     res.status = status;
+    L_DEBUG("http %s %s -> %ld (%lld ms, %zu B)", method.c_str(), url.c_str(),
+            status, std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count() - t0,
+            res.body.size());
 
     if (rc == CURLE_OK) {
         // done

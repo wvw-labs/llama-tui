@@ -469,6 +469,7 @@ LLAMA_LIVE_URL=http://myhost:8080 make test
 | `suites/tui/tui_tools_call_test.py` | `/tools` grouping (servers → tools) and direct tool calls with parameter prompts |
 | `suites/tui/tui_tools_legacy_test.py` | `/tools` on older llama.cpp builds without the `mcp_server` field (servers derived from `<server>_<tool>` names) |
 | `suites/tui/tui_auth_test.py` | API key: 401 without it, `LLAMA_TUI_API_KEY` and `/set API_KEY=...` + reconnect work, chat stream authenticated |
+| `suites/tui/tui_log_test.py` | logging: sinks (file/stderr/off), default `XDG_STATE_HOME` location, `-v`/`-vv` verbosity, log content (startup, turn start/end, tool calls) |
 | `suites/unit/json_test.py` | unit tests for the hand-rolled JSON parser/serializer: escapes, surrogates, NUL/control chars, invalid UTF-8, depth/node caps, fuzz |
 | `suites/tui/tui_mcp_test.py` | client-side MCP via `mcp.json`: http (streamable HTTP, incl. `isError` results), sse (HTTP+SSE transport, type inferred from the `/sse` URL and explicit `"type": "sse"`), stdio servers (per-call `docker exec` in the `LLAMA_TUI_MCP_DOCKER` container with a fake docker – incl. `-e` env passthrough – and the refusal without it), invalid configs (parse error, missing `mcpServers`, stdio without `command`, http without `url`, unknown type), the config merge (home + project + `LLAMA_TUI_MCP_CONFIG`, later files override duplicates with a warning, `./.mcp.json` accepted), `./.env` feeding `LLAMA_TUI_MCP_DOCKER`, `/clear` reinstating the servers, tool lists merged into `/tools`, direct calls, `/mcp`, `/mcp reload` |
 | `suites/tui/tui_builtin_tools_test.py` | the client's own built-ins when the server offers none: `read_file`/`write_file`/`edit_file`/`exec_shell_command`/`file_glob_search`/`grep_search`/`get_info`, all executed via `docker exec` in the container |
@@ -500,6 +501,24 @@ interactive use:
 python3 test/mocks/mock_server.py 8099 &   # general-purpose mock
 LLAMA_TUI_URL=http://127.0.0.1:8099 ./llama-tui
 ```
+
+## Logging
+
+llama-tui logs to a file by default: `$XDG_STATE_HOME/llama-tui/llama-tui.log`
+(fallback `~/.local/state/...`), rotating once at 5 MB (`<name>.1`).
+
+| Setting | Values | Meaning |
+|---------|--------|---------|
+| `LLAMA_TUI_LOG` | path (default), `stderr`, `syslog`, `off` | sink |
+| `LLAMA_TUI_LOG_LEVEL` | `ERROR`/`WARN`/`INFO`/`DEBUG`/`TRACE` | level; the `-v` flags override |
+| `-v` / `-vv` / `-vvv` | – | DEBUG / TRACE / TRACE + wire dump (HTTP lines, raw SSE data) |
+
+Default level is INFO. Logged at INFO: startup (URL, cwd), connects and
+failures, MCP config loads, every tool call (name, param/result size,
+duration), turn start/end (message count, completion/prompt tokens, t/s),
+context-pressure drops. WARN: bad-request self-healing drops, tool-round
+limit. DEBUG: HTTP requests (method, URL, status, duration, size). TRACE:
+every SSE data line.
 
 ## llama-stats dashboard
 
