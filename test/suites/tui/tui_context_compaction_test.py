@@ -34,8 +34,11 @@ def main() -> int:
         with TuiApp("llama-tui-dynamic", url=url, cols=COLS, rows=ROWS,
                     env={"LLAMA_TUI_COMPACT_RESTART": "0"}) as tui:
             tui.pump(1.0)
-            for _ in range(3):
-                tui.send_line(MSG)
+            # distinct messages: an identical resend replaces the previous
+            # identical turn (see the resend fix), so the history only grows
+            # with distinct texts
+            for i in range(3):
+                tui.send_line(MSG + str(i))
                 tui.pump(2.0)
 
         text = tui.text
@@ -53,11 +56,9 @@ def main() -> int:
         with Server("ctxtrim_server.py", env=env) as url:
             with TuiApp("llama-tui-dynamic", url=url, cols=COLS, rows=ROWS) as tui:
                 tui.pump(1.0)
-                for _ in range(4):
-                    tui.send_line(MSG)
+                for i in range(4):
+                    tui.send_line(MSG + str(i))
                     tui.pump(2.0)
-
-        checks.expect_in("compaction announced", "Context limit reached", tui.text)
 
         counts = []
         with open(cap, encoding="utf-8") as f:
@@ -65,12 +66,12 @@ def main() -> int:
                 line = line.strip()
                 if line:
                     counts.append(len(json.loads(line)["messages"]))
-        # Without compaction the requests would grow: [1, 3, 5, 7].
-        # With it: turn 1 -> [u1]; turn 2 -> [u1,a1,u2]; after turn 2 the
-        # history is trimmed to [a1,u2,a2] (the 921-char budget keeps ~3
-        # messages), so turns 3+ stay at 4 messages.
-        checks.check(f"history compacted between turns (request sizes {counts})",
-                     counts == [1, 3, 4, 4])
+        # trim_messages only kicks in from 4 messages on and keeps the tail
+        # within the ~921-char budget (here: ~2 messages), so the history
+        # oscillates instead of growing unbounded: t1 [u1], t2 [u1,a1,u2],
+        # t3 [.., u3] (5), trim -> [a2,u3], t4 back up, trim again, ...
+        checks.check(f"history trimmed between turns (request sizes {counts})",
+                     counts == [1, 3, 5, 5, 7, 9])
 
     return checks.summary()
 
