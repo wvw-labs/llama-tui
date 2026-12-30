@@ -2606,6 +2606,49 @@ static bool msg_has_tool_calls(const mj::Value& m) {
     return tc && tc->is_array() && !tc->arr.empty();
 }
 
+// Scrub llama-server media markers from one outgoing message (see
+// scrub_media_markers in sanitize.hpp): plain or multimodal content, echoed
+// reasoning and tool-call arguments - every string the server tokenizes.
+// Done in place, so the committed history is cleaned too.
+static void scrub_msg_media_markers(mj::Value& m) {
+    if (const mj::Value* c = m.find("content")) {
+        if (c->is_string()) {
+            if (c->str.find("<__media") != std::string::npos) {
+                m["content"] = mj::mkStr(scrub_media_markers(c->str));
+            }
+        } else if (c->is_array()) {
+            for (auto& p : m["content"].arr) {
+                if (const mj::Value* t = p.find("text")) {
+                    if (t->is_string() &&
+                        t->str.find("<__media") != std::string::npos) {
+                        p["text"] = mj::mkStr(scrub_media_markers(t->str));
+                    }
+                }
+            }
+        }
+    }
+    if (const mj::Value* rc = m.find("reasoning_content")) {
+        if (rc->is_string() && rc->str.find("<__media") != std::string::npos) {
+            m["reasoning_content"] = mj::mkStr(scrub_media_markers(rc->str));
+        }
+    }
+    if (const mj::Value* tc = m.find("tool_calls")) {
+        if (tc->is_array()) {
+            for (auto& e : m["tool_calls"].arr) {
+                if (const mj::Value* fn = e.find("function")) {
+                    if (const mj::Value* ar = fn->find("arguments")) {
+                        if (ar->is_string() &&
+                            ar->str.find("<__media") != std::string::npos) {
+                            e["function"]["arguments"] =
+                                mj::mkStr(scrub_media_markers(ar->str));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // The comparable text of a message: plain string content, or the text parts
 // of a multimodal content array (user messages sent with /img attachments
 // carry an array). Used to recognise "the same message again" on resend -
@@ -3054,7 +3097,14 @@ static void run_chat_turn() {
         mj::Value req = mj::mkObj();
         req["model"] = mj::mkStr(model);
         mj::Value marr = mj::mkArr();
-        for (const auto& m : msgs) marr.push(m);
+        // Scrub media markers from every outgoing message: a marker in the
+        // text without a matching image is a permanent 400 "Failed to
+        // tokenize prompt" (llama.cpp #27249) - e.g. from a /props tool
+        // result that quoted the server's own media_marker.
+        for (auto& m : msgs) {
+            scrub_msg_media_markers(m);
+            marr.push(m);
+        }
         req["messages"] = marr;
         // Debug: dump every request to LLAMA_TUI_DEBUG_REQUESTS (one JSON
         // object per line) to see exactly what the model is fed.
@@ -3361,6 +3411,10 @@ static void run_chat_turn() {
                 // POST /tools. read_image hands images back via the out-param.
                 result = call_tool(url, tc.name, params, &imgs);
             }
+            // Tool output can quote the server's media_marker (e.g. an agent
+            // curling /props): scrub it here so the marker never enters the
+            // history and wedges every later request (llama.cpp #27249).
+            result = scrub_media_markers(result);
             if (result.size() > 4000) {
                 result = utf8_truncate(result, 4000) + " ... (truncated)";
             }
