@@ -498,6 +498,9 @@ static bool g_clear_screen = false;
 static long long g_last_render_ms = 0; // for frame pacing
 
 static void add_line(const std::string& text, int fg = 37, bool bold = false) {
+    // Every line the UI shows also lands in the log at DEBUG (the explicit
+    // WARN/ERROR paths log at their level before/afterwards).
+    L_DEBUG("ui: %s", text.c_str());
     g_lines.push_back({text, fg, bold});
     g_cur_line = std::string::npos;
     g_cur_reason_line = std::string::npos;
@@ -1290,7 +1293,10 @@ static void append_mcp_tools(std::vector<mj::Value>& defs) {
     if (cfg.servers.empty()) return;
     std::vector<std::string> errors;
     auto ts = mcp::all_tool_definitions(cfg, g_tool_timeout.load(), errors);
-    for (const auto& e : errors) push_line("MCP: " + e, 33);
+    for (const auto& e : errors) {
+        L_WARN("MCP: %s", e.c_str());
+        push_line("MCP: " + e, 33);
+    }
     // Collision check: a prefixed MCP tool name that matches a client
     // built-in or a server /tools entry would be shadowed in dispatch.
     for (auto& d : ts) {
@@ -2065,6 +2071,9 @@ static std::string call_tool(const std::string& url, const std::string& tool,
     }
     L_INFO("tool: %s params=%zuB result=%zuB %lldms",
            tool.c_str(), mj::dump(params).size(), result.size(), now_ms() - t0);
+    if (result.rfind("Error:", 0) == 0) {
+        L_WARN("tool error: %s: %.200s", tool.c_str(), result.c_str());
+    }
     return result;
 }
 
@@ -5105,6 +5114,7 @@ static int run_headless(const std::string& prompt, const std::string& load_path)
         g_worker = std::thread(chat_worker, false);
     } catch (...) {
         g_busy = false;
+        L_ERROR("could not start worker thread");
         fprintf(stderr, "llama-tui: could not start worker thread\n");
         return 1;
     }
