@@ -125,6 +125,11 @@ static std::string g_compact_resume_prompt =
     "up again: working directory, a pointer to TODO.md, the open work and the "
     "next step. Output only the prompt text.";
 static std::atomic<int> g_compact_restart{1};
+
+// Session stats for the log: start time and turn count (the turn end line
+// carries the per-turn duration; the shutdown line the session uptime).
+static long long g_session_start_ms = 0;
+static std::atomic<int> g_turn_count{0};
 // Set while compact_restart_session() runs its internal turns: those turns
 // must not re-trigger the threshold check (else a small context window would
 // restart the session after every single turn, forever).
@@ -2069,8 +2074,13 @@ static std::string call_tool(const std::string& url, const std::string& tool,
         result = utf8_truncate(result, (size_t)(cap_kb * 1024)) +
                  " ... (truncated to " + std::to_string(cap_kb) + " KB)";
     }
+    long long t_el = now_ms() - t0;
     L_INFO("tool: %s params=%zuB result=%zuB %lldms",
-           tool.c_str(), mj::dump(params).size(), result.size(), now_ms() - t0);
+           tool.c_str(), mj::dump(params).size(), result.size(), t_el);
+    if (t_el >= (long long)g_tool_timeout.load() * 1000) {
+        L_WARN("tool timeout: %s took %lldms (cap %lds)", tool.c_str(), t_el,
+               g_tool_timeout.load());
+    }
     if (result.rfind("Error:", 0) == 0) {
         L_WARN("tool error: %s: %.200s", tool.c_str(), result.c_str());
     }
@@ -2945,6 +2955,7 @@ static void run_chat_turn() {
         std::lock_guard<std::mutex> l(g_msg_mtx);
         msgs = g_messages; // includes the user message that started this turn
     }
+    long long t_turn_start = now_ms();
     L_INFO("turn start: messages=%zu", msgs.size());
     size_t base = msgs.size();      // index of this turn's first message (moves when trimmed)
     bool completed = false;
@@ -3413,9 +3424,10 @@ static void run_chat_turn() {
         if (tps <= 0 && turn_last_chunk_ms > turn_first_chunk_ms) {
             tps = (double)tokens * 1000.0 / (double)(turn_last_chunk_ms - turn_first_chunk_ms);
         }
-        L_INFO("turn end: completed=%d reason=%s tokens=%lld prompt_tokens=%lld chunks=%llu tps=%.1f",
+        L_INFO("turn end: completed=%d reason=%s tokens=%lld prompt_tokens=%lld chunks=%llu tps=%.1f duration=%lldms",
                completed ? 1 : 0, fail_reason.c_str(), tokens, turn_prompt_tokens,
-               turn_chunks, tps);
+               turn_chunks, tps, now_ms() - t_turn_start);
+        g_turn_count.fetch_add(1);
         std::string s = "last: " + std::to_string(tokens) + " tok";
         if (tps > 0) {
             char buf[32];
@@ -3562,6 +3574,7 @@ static void chat_worker_run(bool queued) {
             g_prompt_queue.pop_front();
         }
         if (ran_any) push_event({"info", "── new chat (fresh context) ──"});
+        L_INFO("queue: running: %s", next.c_str());
         {
             std::lock_guard<std::mutex> l(g_msg_mtx);
             // fresh context: drop everything, keep a leading system message
@@ -4290,6 +4303,7 @@ static void run_command(const std::string& cmd) {
         {
             std::lock_guard<std::mutex> l(g_queue_mtx);
             g_prompt_queue.push_back(arg);
+            L_INFO("queue: queued (%zu): %s", g_prompt_queue.size(), arg.c_str());
         }
         add_line("Queued (" + std::to_string(queue_size()) + "): " + arg, 33);
         if (!g_busy.load()) {
@@ -4420,6 +4434,7 @@ static void run_command(const std::string& cmd) {
     if (cmd == "/connect" || cmd.compare(0, 9, "/connect ") == 0) {
         // /connect            -> reconnect to the current URL
         // /connect <url>      -> reconnect to a different server
+        L_INFO("reconnect: %s", cmd.c_str());
         if (g_busy.load()) {
             add_line("Busy - please wait for the current response.", 33);
             return;
@@ -5147,6 +5162,9 @@ static int run_headless(const std::string& prompt, const std::string& load_path)
     g_worker.join();
     fputc('\n', stdout);
     fflush(stdout);
+    L_INFO("session end: uptime=%llds turns=%d headless=%d failed=%d",
+           g_session_start_ms ? (now_ms() - g_session_start_ms) / 1000 : -1,
+           g_turn_count.load(), 1, g_headless_failed ? 1 : 0);
     return g_headless_failed ? 1 : 0;
 }
 
@@ -5281,6 +5299,7 @@ int main(int argc, char** argv) {
         log_::set_wire(verbosity >= 3);
         const char* dest = std::getenv("LLAMA_TUI_LOG");
         log_::init(dest ? dest : "", lvl);
+        g_session_start_ms = now_ms();
         char cwd[4096];
         L_INFO("startup: url=%s cwd=%s verbosity=%d level=%s",
                g_url.c_str(), getcwd(cwd, sizeof(cwd)) ? cwd : "?",
@@ -5412,6 +5431,9 @@ int main(int argc, char** argv) {
     }
 
     // clean shutdown: all blocking network waits poll g_abort every ~200 ms
+    L_INFO("session end: uptime=%llds turns=%d",
+           g_session_start_ms ? (now_ms() - g_session_start_ms) / 1000 : -1,
+           g_turn_count.load());
     g_abort = true;
     bool stuck = false;
     if (!join_or_detach(g_worker, g_busy, 3000)) stuck = true;

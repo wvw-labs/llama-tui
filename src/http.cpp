@@ -366,6 +366,8 @@ HttpResult http_request(const std::string& url, const std::string& method,
     } else if (rc == CURLE_WRITE_ERROR || rc == CURLE_ABORTED_BY_CALLBACK) {
         res.error = "aborted";
     } else if (rc == CURLE_OPERATION_TIMEDOUT) {
+        L_WARN("http timeout: %s %s after %lds", method.c_str(), url.c_str(),
+               g_connect_timeout_sec.load());
         res.error = "Timeout";
     } else {
         res.error = errbuf[0] ? errbuf : curl_easy_strerror(rc);
@@ -452,6 +454,8 @@ bool http_sse(const std::string& url, const std::string& body,
     // some chunks is still an abort, not a successful stream.
     if (rc != CURLE_OK) {
         if (rc == CURLE_OPERATION_TIMEDOUT) {
+            L_WARN("sse timeout: %s after %lds (status %ld)", url.c_str(),
+                   g_sse_deadline_sec.load(), st);
             err = st == 0
                 ? "Stream timeout: no response within " + std::to_string(g_sse_deadline_sec.load()) +
                       " s (server may still be processing; raise SSE_TIMEOUT)"
