@@ -56,6 +56,24 @@ def main() -> int:
                 tui.pump(4.0)
                 checks.expect_in("stderr sink", "turn start:", tui.text)
 
+            # ---- commands and UI events land in the log (pty run)
+            log6 = os.path.join(tmp, "ll6.log")
+            env6 = {"LLAMA_TUI_LOG": log6, "LLAMA_TUI_URL": url}
+            with TuiApp("llama-tui-dynamic", args=["-v"], cols=100, rows=30,
+                        env=env6, cwd=tmp) as tui:
+                tui.pump(2.0)
+                tui.send_line("/props")
+                tui.pump(1.0)
+                tui.send_line("/set COMPACT=1")
+                tui.pump(0.5)
+                tui.send_line("hi")   # tool round -> tool/toolres events
+                tui.pump(2.5)
+            body6 = open(log6).read() if os.path.exists(log6) else ""
+            checks.expect_in("command logged", "command: /props", body6)
+            checks.expect_in("command logged (set)", "command: /set COMPACT=1", body6)
+            checks.expect_in("event logged (tool)", "event tool:", body6)
+            checks.expect_in("event logged (toolres)", "event toolres:", body6)
+
             # ---- off: no file at the default path
             env4 = {"LLAMA_TUI_LOG": "off", "LLAMA_TUI_URL": url,
                     "XDG_STATE_HOME": tmp + "/state2"}

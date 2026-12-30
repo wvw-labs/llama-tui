@@ -252,6 +252,16 @@ static std::mutex g_q_mtx;
 static std::deque<Event> g_q;
 
 static void push_event(Event e) {
+    // Every event the UI shows also lands in the log: error/warn at their
+    // level, notices at INFO, tool traffic at DEBUG (the full tool call is
+    // logged with timings in call_tool), streaming chunks at TRACE.
+    if (e.kind == "error") L_ERROR("event error: %s", e.text.c_str());
+    else if (e.kind == "warn") L_WARN("event warn: %s", e.text.c_str());
+    else if (e.kind == "info" || e.kind == "status")
+        L_INFO("event: %s", e.text.c_str());
+    else if (e.kind == "tool") L_DEBUG("event tool: %s", e.text.c_str());
+    else if (e.kind == "toolres")
+        L_DEBUG("event toolres: %.160s", e.text.c_str());
     {
         std::lock_guard<std::mutex> l(g_q_mtx);
         g_q.push_back(std::move(e));
@@ -2964,7 +2974,6 @@ static void run_chat_turn() {
         loop_guard.reset(); // fresh window for every round
         if (g_abort.load()) { fail_reason = "aborted"; break; }
         if (round > g_max_tool_rounds) {
-            L_WARN("tool round limit (%d) reached - stopping", g_max_tool_rounds.load());
             push_event({"info", "Tool round limit (" + std::to_string(g_max_tool_rounds) +
                 ") reached - stopping."});
             // keep the history well-formed: it has to end with an assistant message
@@ -2988,7 +2997,6 @@ static void run_chat_turn() {
             if (removed > 0) {
                 if (new_count > msgs.size()) new_count = msgs.size();
                 base = msgs.size() - new_count;
-                L_INFO("context pressure: dropped %zu messages mid-turn", removed);
             push_event({"info", "Context pressure - dropped " + std::to_string(removed) +
                     " older messages mid-turn."});
             }
@@ -3241,9 +3249,7 @@ static void run_chat_turn() {
                 }
                 std::string why = err.empty() ? ("HTTP " + std::to_string(status))
                                               : utf8_truncate(err, 160);
-                L_WARN("bad request: dropped newest message (retry %d/8): %s",
-                       req_drops, why.c_str());
-                push_event({"info", "Server rejected the request (" + why +
+                push_event({"warn", "Server rejected the request (" + why +
                     ") - dropped the newest message, retrying (" +
                     std::to_string(req_drops) + "/8)."});
                 continue;
@@ -3432,7 +3438,6 @@ static bool compact_restart_session(int prompt_n) {
         hist = g_messages;
     }
     if (hist.empty()) return false;
-    L_INFO("compact restart: session restart via TODO.md + continuation prompt");
     g_compact_in_restart = true;
     push_event({"info", "Context threshold - documenting state in TODO.md ..."});
 
@@ -4157,6 +4162,7 @@ static void run_aux_command(std::function<void()> job) {
 }
 
 static void run_command(const std::string& cmd) {
+    L_INFO("command: %s", cmd.c_str());
     if (cmd == "/help" || cmd == "/h") {
         add_line("Inside App:", 33, true);
         for (const auto& e : kHelpCommands) add_line(help_row(e), 36);
@@ -4708,6 +4714,7 @@ static void handle_keys(const std::string& incoming) {
         if (g_in_paste) {
             if (c == 3) { // Ctrl+C: abort the current processing (don't exit)
                 if (g_busy.load()) {
+                    L_INFO("CTRL+C (paste): aborting turn and clearing the queue");
                     g_abort = true;
                     clear_queue(); // kill the whole /run queue
                 }
@@ -4781,6 +4788,7 @@ static void handle_keys(const std::string& incoming) {
             } else if (g_busy.load()) {
                 // The chat worker notices g_abort, stops the turn and resets it.
                 // The whole /run queue is killed with it.
+                L_INFO("CTRL+C: aborting turn and clearing the queue");
                 g_abort = true;
                 size_t dropped = clear_queue();
                 add_line(dropped > 0
