@@ -30,6 +30,8 @@ def main() -> int:
             checks.expect_in("turn start", "turn start: messages=1", body)
             checks.expect_in("tool call logged", "tool: get_time", body)
             checks.expect_in("turn end", "turn end: completed=1", body)
+            checks.expect_in("turn duration", "duration=", body)
+            checks.expect_in("session uptime", "session end: uptime=", body)
             checks.check("no wire dump at INFO", "sse data:" not in body)
 
             # ---- -vv adds the SSE wire dump
@@ -68,11 +70,40 @@ def main() -> int:
                 tui.pump(0.5)
                 tui.send_line("hi")   # tool round -> tool/toolres events
                 tui.pump(2.5)
+                tui.send_line("/run queued-prompt")
+                tui.pump(2.5)
             body6 = open(log6).read() if os.path.exists(log6) else ""
             checks.expect_in("command logged", "command: /props", body6)
             checks.expect_in("command logged (set)", "command: /set COMPACT=1", body6)
             checks.expect_in("event logged (tool)", "event tool:", body6)
             checks.expect_in("event logged (toolres)", "event toolres:", body6)
+            checks.expect_in("queue push logged", "queue: queued", body6)
+            checks.expect_in("queue run logged", "queue: running", body6)
+
+            # ---- tool timeout: TOOL_TIMEOUT=1 + a slow command -> WARN line
+            bindir = os.path.join(tmp, "bin")
+            os.makedirs(bindir, exist_ok=True)
+            docker = os.path.join(bindir, "docker")
+            with open(docker, "w") as f:
+                f.write("#!/bin/sh\nshift; shift\n[ \"$1\" = -i ] && shift\nshift\nexec \"$@\"\n")
+            os.chmod(docker, 0o755)
+            log7 = os.path.join(tmp, "ll7.log")
+            with Server("notools_server.py") as url7:
+                env7 = {"LLAMA_TUI_LOG": log7, "LLAMA_TUI_URL": url7,
+                    "LLAMA_TUI_TOOL_TIMEOUT": "1",
+                        "LLAMA_TUI_MCP_DOCKER": "sandbox",
+                        "PATH": bindir + os.pathsep + os.environ["PATH"]}
+                with TuiApp("llama-tui-dynamic", cols=100, rows=30, env=env7,
+                            cwd=tmp) as tui:
+                    tui.pump(2.0)
+                    tui.send_line("/tools built-in exec_shell_command")
+                    tui.pump(0.8)
+                    tui.send_line("sleep 3")
+                    tui.pump(0.5)
+                    tui.send("\n")   # skip the optional timeout param
+                    tui.pump(4.0)
+            body7 = open(log7).read() if os.path.exists(log7) else ""
+            checks.expect_in("tool timeout logged", "tool timeout:", body7)
 
             # ---- off: no file at the default path
             env4 = {"LLAMA_TUI_LOG": "off", "LLAMA_TUI_URL": url,
