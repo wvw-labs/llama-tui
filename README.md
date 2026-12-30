@@ -81,6 +81,16 @@ with `make screenshots-live` / `python3 test/tools/capture_screenshots.py
   summary is kept as a system message - so a 2-hour session does not forget
   why a file was modified 40 tool rounds ago (`/compact <focus>` steers the
   summary).
+- **Self-healing requests**: a request the server rejects (HTTP 400/5xx parse
+  error, dangling `tool_calls` without results) is repaired automatically: the
+  poisoned newest message is dropped and the round retried (bounded, 8 per
+  turn), so a session heals instead of staying broken until `/clear`. Media
+  markers (`<__media_…__>`) that llama-server publishes via `/props` (llama.cpp
+  #27249) are scrubbed from tool results and from every outgoing message (also
+  echoed reasoning and tool-call arguments) before sending - otherwise one
+  `curl /props` tool result wedged the session with a permanent `400 Failed to
+  tokenize prompt`. Resending an identical message replaces the previous
+  identical turn instead of stacking a duplicate.
 - **Headless / pipe mode**: `llama-tui -p "PROMPT"` (or piped stdin) skips
   the raw terminal, reads stdin as context, runs the full agentic
   tool-calling turn and streams the assistant response to stdout - the agent
@@ -471,6 +481,8 @@ LLAMA_LIVE_URL=http://myhost:8080 make test
 | `suites/tui/tui_loop_guard_test.py` | thinking-loop guard: cut off looping reasoning, nudge, direct answer |
 | `suites/tui/tui_context_compaction_test.py` | context compaction: server-side context-exhausted retry, history trimmed between turns |
 | `suites/tui/tui_badrequest_test.py` | bad-request self-healing: HTTP 400 parse error drops the poisoned message, retries, session keeps working |
+| `suites/tui/tui_mediamarker_test.py` | media-marker wedge regression: a `/props` tool result quoting the server's `media_marker` is scrubbed from the history, the turn completes without a single `400 Failed to tokenize prompt` (llama.cpp #27249) |
+| `suites/tui/tui_resend_test.py` | resending an identical message replaces the previous identical turn (no stacked duplicates), also for image messages |
 | `suites/tui/tui_tools_format_test.py` | `/tools` output: descriptions cut to 2 lines, ellipsised, no dangling dash |
 | `suites/tui/tui_tools_call_test.py` | `/tools` grouping (servers → tools) and direct tool calls with parameter prompts |
 | `suites/tui/tui_tools_legacy_test.py` | `/tools` on older llama.cpp builds without the `mcp_server` field (servers derived from `<server>_<tool>` names) |
@@ -598,7 +610,8 @@ src/http.hpp      HTTP client over statically linked libcurl (TLS, chunked,
                   content-encoding, SSE; abort callback) - shared
 src/http.cpp
 src/main.cpp      llama-tui: TUI (rendering, input, chat/tool logic)
-src/sanitize.hpp  terminal-escape sanitiser - shared by both binaries
+src/sanitize.hpp  terminal-escape sanitiser + llama-server media-marker
+                  scrubber - shared by both binaries
 src/skills.hpp    Claude-compatible skills: .claude/skills scan + frontmatter parse
 src/stats_main.cpp llama-stats: dashboard entry point
 src/prom.cpp/hpp  Prometheus text-format parser (llama-stats)
