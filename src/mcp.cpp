@@ -264,12 +264,19 @@ Value with_meta(Value params) {
 
 // True when an error from the modern first request hints that the server is
 // legacy (wants the initialize handshake): invalid request (-32600), auth
-// required (-32002) or unknown method (-32601), or a message mentioning
+// required (-32002), unknown method (-32601), unsupported protocol version
+// (-32022), a transport-level rejection of the _meta envelope (HTTP 400/404/
+// 405/406 - e.g. go-sdk's streamable HTTP handler rejects the modern first
+// request when it does not understand the envelope), or a message mentioning
 // "initialize".
 bool looks_like_initialize_error(const std::string& err) {
     if (err.find("MCP error -32600") == 0 ||
         err.find("MCP error -32002") == 0 ||
-        err.find("MCP error -32601") == 0)
+        err.find("MCP error -32601") == 0 ||
+        err.find("MCP error -32022") == 0)
+        return true;
+    if (err == "HTTP 400" || err == "HTTP 404" ||
+        err == "HTTP 405" || err == "HTTP 406")
         return true;
     size_t p = err.find(": ");
     std::string msg = (p == std::string::npos) ? err : err.substr(p + 2);
@@ -281,6 +288,8 @@ bool looks_like_initialize_error(const std::string& err) {
 
 // Pull the JSON-RPC response with id == want_id out of one JSON document
 // (a plain JSON-RPC response, or an SSE body holding several messages).
+// want_id == 0 accepts the first message carrying any numeric id (the http
+// transport uses it when the response id cannot be probed from an SSE body).
 // Returns true when found; err is set for a JSON-RPC error object.
 bool extract_response(const std::string& body, long want_id, Value& out,
                       std::string& err) {
@@ -299,7 +308,8 @@ bool extract_response(const std::string& body, long want_id, Value& out,
             Value v;
             try { v = mj::parse(payload); } catch (...) { continue; }
             const Value* id = v.find("id");
-            if (id && id->is_number() && (long)id->as_number() == want_id) {
+            if (id && id->is_number() &&
+                (want_id == 0 || (long)id->as_number() == want_id)) {
                 out = std::move(v);
                 return true;
             }
@@ -328,7 +338,8 @@ bool extract_response(const std::string& body, long want_id, Value& out,
             return false;
         }
         const Value* id = v.find("id");
-        if (!id || !id->is_number() || (long)id->as_number() != want_id) {
+        if (!id || !id->is_number() ||
+            (want_id != 0 && (long)id->as_number() != want_id)) {
             err = "unexpected JSON-RPC message (no matching id)";
             return false;
         }
