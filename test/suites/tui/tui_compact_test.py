@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Tests /compact and the COMPACT setting.
 
-Phase 1 (simple mode, default): /compact drops old messages; no summary
-request (stream=false) is made; /set COMPACT=1 switches the mode.
-Phase 2 (COMPACT=1 via env): /compact first asks the model for a summary
+Phase 1 (COMPACT=1 simple): /compact drops old messages; no summary
+request (stream=false) is made; /set COMPACT=3 switches the mode.
+Phase 2 (COMPACT=3 via env): /compact first asks the model for a summary
 (stream=false request), keeps it as a system message and drops the rest;
 the next chat request carries the summary.
+Phase 4: CONTEXT_SIZE is the fallback window when the server reports no
+n_ctx via /props (plain OpenAI-compatible APIs) - compaction still trips.
 """
 import json
 import os
@@ -34,9 +36,10 @@ def main() -> int:
     # --- phase 1: simple compaction --------------------------------------
     with tempfile.TemporaryDirectory() as tmp:
         cap = os.path.join(tmp, "capture.jsonl")
-        env = {"CHAT_CAPTURE": cap, "N_CTX": "512"}
+        env = {"CHAT_CAPTURE": cap, "N_CTX": "512", "LLAMA_TUI_COMPACT": "1"}
         with Server("compact_server.py", env=env) as url:
-            with TuiApp("llama-tui-dynamic", url=url, cols=COLS, rows=ROWS) as tui:
+            with TuiApp("llama-tui-dynamic", url=url, cols=COLS, rows=ROWS,
+                        env=env) as tui:
                 tui.pump(1.0)
                 chat_two_turns(tui)  # 8 messages (2x user+tool+toolresult+answer)
 
@@ -59,11 +62,11 @@ def main() -> int:
                                  "kept)", tui.screen_text())
 
                 # the mode toggle is visible in /set
-                tui.send_line("/set COMPACT=1")
+                tui.send_line("/set COMPACT=3")
                 tui.pump(0.4)
                 checks.expect_in("/set COMPACT: confirmed",
-                                 "COMPACT = 1 (llm summary)", tui.screen_text())
-                tui.send_line("/set COMPACT=0")
+                                 "COMPACT = 3 (LLM auto-compaction)", tui.screen_text())
+                tui.send_line("/set COMPACT=1")
                 tui.pump(0.4)
 
         with open(cap, encoding="utf-8") as f:
@@ -74,7 +77,7 @@ def main() -> int:
     # --- phase 2: LLM-summarized compaction -------------------------------
     with tempfile.TemporaryDirectory() as tmp:
         cap = os.path.join(tmp, "capture.jsonl")
-        env = {"CHAT_CAPTURE": cap, "N_CTX": "512", "LLAMA_TUI_COMPACT": "1"}
+        env = {"CHAT_CAPTURE": cap, "N_CTX": "512", "LLAMA_TUI_COMPACT": "3"}
         with Server("compact_server.py", env=env) as url:
             with TuiApp("llama-tui-dynamic", url=url, cols=COLS, rows=ROWS,
                         env=env) as tui:
@@ -116,13 +119,13 @@ def main() -> int:
         checks.expect_in("compacted history: summary kept as system message",
                          "[Summary of the compacted conversation]", joined)
 
-    # --- phase 3: automatic end-of-turn compaction with COMPACT=1 ----------
+    # --- phase 3: automatic end-of-turn compaction with COMPACT=3 ----------
     # prompt_n (450) is above the 80% threshold of n_ctx (512), so the turn
     # itself triggers the summarized compaction - no /compact needed.
     with tempfile.TemporaryDirectory() as tmp:
         cap = os.path.join(tmp, "capture.jsonl")
         env = {"CHAT_CAPTURE": cap, "N_CTX": "512", "PROMPT_N": "450",
-               "LLAMA_TUI_COMPACT": "1"}
+               "LLAMA_TUI_COMPACT": "3"}
         with Server("compact_server.py", env=env) as url:
             with TuiApp("llama-tui-dynamic", url=url, cols=COLS, rows=ROWS,
                         env=env) as tui:
@@ -150,6 +153,25 @@ def main() -> int:
                            if isinstance(m.get("content"), str))
         checks.expect_in("auto compaction: summary kept for the next turn",
                          "[Summary of the compacted conversation]", joined)
+
+    # --- phase 4: CONTEXT_SIZE fallback when /props reports no n_ctx ------
+    # N_CTX=0 -> props has no window; LLAMA_TUI_CONTEXT_SIZE=512 is the
+    # effective window, and PROMPT_N=450 is above its 80% threshold.
+    with tempfile.TemporaryDirectory() as tmp:
+        cap = os.path.join(tmp, "capture.jsonl")
+        env = {"CHAT_CAPTURE": cap, "N_CTX": "0", "PROMPT_N": "450",
+               "LLAMA_TUI_COMPACT": "1", "LLAMA_TUI_CONTEXT_SIZE": "512"}
+        with Server("compact_server.py", env=env) as url:
+            with TuiApp("llama-tui-dynamic", url=url, cols=COLS, rows=ROWS,
+                        env=env) as tui:
+                tui.pump(1.0)
+                tui.send_line("auto one " + MSG)
+                tui.pump(2.5)
+                tui.send_line("auto two " + MSG)
+                tui.pump(2.5)
+                checks.expect_in("CONTEXT_SIZE fallback: compaction tripped",
+                                 "Context limit reached - dropped",
+                                 tui.screen_text())
 
     return checks.summary()
 

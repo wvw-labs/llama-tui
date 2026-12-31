@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mock server for the /compact + COMPACT=1 tests.
+"""Mock server for the /compact + COMPACT=3 tests.
 
 Like mock_server.py (tool call on the first request, streamed final answer
 afterwards), plus:
@@ -17,8 +17,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CAPTURE = os.environ.get("CHAT_CAPTURE", "")
 N_CTX = int(os.environ.get("N_CTX", "4096"))
-# prompt_n reported in the stream timings: above 80% of N_CTX the client
-# compacts automatically at the end of the turn (PROMPT_N env for tests)
+# prompt_n reported in the stream timings: above COMPACT_THRESHOLD (default
+# 80%) of N_CTX the client compacts automatically at the end of the turn
+# (PROMPT_N env for tests)
 PROMPT_N = int(os.environ.get("PROMPT_N", "24"))
 
 TOOLS = [

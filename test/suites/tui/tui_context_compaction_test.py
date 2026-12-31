@@ -27,12 +27,12 @@ def main() -> int:
     checks = Checks()
 
     # --- 1. server-side context exhaustion -> trim + retry ----------------
-    # LLAMA_TUI_COMPACT_RESTART=0: this suite tests the mid-round trim+retry
+    # LLAMA_TUI_COMPACT=1 (simple): this suite tests the mid-round trim+retry
     # and the plain end-of-turn trimming; the session restart at the
     # threshold is covered by tui_compact_restart_test.py.
     with Server("ctxexhaust_server.py") as url:
         with TuiApp("llama-tui-dynamic", url=url, cols=COLS, rows=ROWS,
-                    env={"LLAMA_TUI_COMPACT_RESTART": "0"}) as tui:
+                    env={"LLAMA_TUI_COMPACT": "1"}) as tui:
             tui.pump(1.0)
             # distinct messages: an identical resend replaces the previous
             # identical turn (see the resend fix), so the history only grows
@@ -52,9 +52,10 @@ def main() -> int:
     # --- 2. end-of-turn compaction with a tiny context --------------------
     with tempfile.TemporaryDirectory() as tmp:
         cap = os.path.join(tmp, "capture.jsonl")
-        env = {"CONTEXT_CAPTURE": cap, "LLAMA_TUI_COMPACT_RESTART": "0"}
+        env = {"CONTEXT_CAPTURE": cap}
         with Server("ctxtrim_server.py", env=env) as url:
-            with TuiApp("llama-tui-dynamic", url=url, cols=COLS, rows=ROWS) as tui:
+            with TuiApp("llama-tui-dynamic", url=url, cols=COLS, rows=ROWS,
+                        env={"LLAMA_TUI_COMPACT": "1"}) as tui:
                 tui.pump(1.0)
                 for i in range(4):
                     tui.send_line(MSG + str(i))
@@ -68,10 +69,10 @@ def main() -> int:
                     counts.append(len(json.loads(line)["messages"]))
         # trim_messages only kicks in from 4 messages on and keeps the tail
         # within the ~921-char budget (here: ~2 messages), so the history
-        # oscillates instead of growing unbounded: t1 [u1], t2 [u1,a1,u2],
-        # t3 [.., u3] (5), trim -> [a2,u3], t4 back up, trim again, ...
+        # oscillates instead of growing unbounded: t1 [u1] (1), t2 [u1,a1,u2]
+        # (3), trim -> t3 [.., u3] (4), trim -> t4 [.., u4] (4), ...
         checks.check(f"history trimmed between turns (request sizes {counts})",
-                     counts == [1, 3, 5, 5, 7, 9])
+                     counts == [1, 3, 4, 4])
 
     return checks.summary()
 

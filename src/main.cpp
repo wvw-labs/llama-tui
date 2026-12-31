@@ -97,6 +97,15 @@ static mcp::Config mcp_config() {
     return g_mcp;
 }
 static std::atomic<int> g_n_ctx{0};        // context window from /props (0 = unknown)
+// LLAMA_TUI_CONTEXT_SIZE / /set CONTEXT_SIZE: fallback context window in
+// tokens for servers that do not report n_ctx via /props (plain
+// OpenAI-compatible APIs do not expose the window size anywhere). Default
+// 512K; 0 = no fallback. The effective window is /props's n_ctx when known,
+// else this value.
+static std::atomic<long> g_context_size{512 * 1024};
+// LLAMA_TUI_COMPACT_THRESHOLD / /set COMPACT_THRESHOLD: the percentage of
+// the context window that triggers compaction (default 80).
+static std::atomic<int> g_compact_threshold{80};
 static std::atomic<bool> g_connected{false};
 static std::atomic<bool> g_connecting{false};
 
@@ -104,27 +113,57 @@ static std::atomic<bool> g_connecting{false};
 static std::mutex g_msg_mtx;
 static std::vector<mj::Value> g_messages;
 
-// Compaction mode (LLAMA_TUI_COMPACT / /set COMPACT): 0 = simple (old
-// messages are dropped), 1 = LLM-summarized (the dropped messages are
-// summarized first and the summary is kept as a system message).
-static std::atomic<int> g_compact_mode{0};
+// Compaction mode (LLAMA_TUI_COMPACT / /set COMPACT):
+// 0 = compact only on context overflow (nothing proactively; on a
+//     server-side context rejection the client trims harder and retries),
+// 1 = simple (old messages are dropped at the threshold),
+// 2 = intelligent session restart (default): the model documents the state
+//     via COMPACT_PROMPT and writes a continuation prompt via
+//     COMPACT_RESUME; llama-tui then clears the session and continues with
+//     that prompt.
+// 3 = LLM auto-compaction (the dropped messages are summarized first and the
+//     summary is kept as a system message).
+static std::atomic<int> g_compact_mode{2};
 
-// Session-restart compaction (default on at the context threshold): instead
-// of dropping old messages, the model documents the project state in TODO.md
-// and writes a short continuation prompt; llama-tui then clears the session
-// and continues with that prompt. Both instructions are customizable via
-// LLAMA_TUI_COMPACT_TODO / LLAMA_TUI_COMPACT_RESUME (and /set COMPACT_TODO /
-// COMPACT_RESUME); LLAMA_TUI_COMPACT_RESTART=0 falls back to plain trimming.
+// Prompts for the session-restart compaction (mode 2), customizable via
+// LLAMA_TUI_COMPACT_PROMPT / LLAMA_TUI_COMPACT_RESUME (and /set
+// COMPACT_PROMPT / COMPACT_RESUME).
 static std::mutex g_compact_prompt_mtx;
-static std::string g_compact_todo_prompt =
-    "The context window is nearly full. Document the current project state in "
-    "TODO.md in the working directory: one short, concise bullet per open item, "
-    "decision and next step - no prose. Use your file tools.";
+static std::string g_compact_prompt =
+    R"PROMPT(ACHTUNG: Dein Context-Fenster ist fast voll. Du wirst gleich neu gestartet und verlierst dabei den gesamten bisherigen Verlauf.
+
+Beende die Arbeit JETZT und sichere den Zustand.
+
+Regeln:
+- Beginne nichts Neues. Keine weiteren Analysen, Tests oder Refactorings.
+- Bringe nur eine laufende Änderung in einen konsistenten Zustand, wenn das mit wenigen kleinen Schritten möglich ist. Sonst notiere genau, was halb fertig ist.
+- Lies keine großen Dateien und erzeuge keine langen Ausgaben.
+
+Dokumentiere den Stand dort, wo es in diesem Projekt vorgesehen ist (z. B. TODO.md, Agentsboard, Notizdateien):
+- Was ist erledigt, was ist in Arbeit, was ist offen?
+- Welche Entscheidungen wurden getroffen und warum?
+- Was wurde versucht und hat nicht funktioniert?
+
+Markiere nur als erledigt, was wirklich fertig und geprüft ist.
+Eine Antwort im Chat ist nicht nötig.
+)PROMPT";
 static std::string g_compact_resume_prompt =
-    "Write a short continuation prompt for a fresh session picking this work "
-    "up again: working directory, a pointer to TODO.md, the open work and the "
-    "next step. Output only the prompt text.";
-static std::atomic<int> g_compact_restart{1};
+    R"PROMPT(Schreibe jetzt den Prompt, mit dem du neu gestartet wirst, damit die Arbeit sofort weitergehen kann.
+
+Der neue Agent kennt den bisherigen Verlauf NICHT. Alles, was er wissen muss, steht in deinem Prompt oder in Dateien, die du darin nennst.
+
+Der Prompt enthält:
+1. Auftrag: die ursprüngliche Aufgabe und das Ziel, möglichst im Wortlaut, inklusive späterer Änderungen durch den Benutzer.
+2. Vorgaben: alle Regeln, Einschränkungen und Wünsche des Benutzers, auch erteilte und verweigerte Freigaben.
+3. Stand: was erledigt und geprüft ist, was halb fertig ist, was noch ungeprüft ist.
+4. Nächster Schritt: die konkrete erste Aktion, danach die weiteren offenen Punkte.
+5. Wissen: wichtige Entscheidungen, Erkenntnisse und Sackgassen, damit nichts wiederholt wird.
+6. Referenzen: relevante Dateipfade, Befehle, IDs und laufende Prozesse oder Sub-Agenten. Verweise auf Dateien, statt ihren Inhalt zu kopieren.
+
+Erfinde nichts. Kennzeichne Unsicheres als unsicher.
+
+Gib NUR den Prompt aus, ohne Einleitung oder Kommentar und ohne Tool-Aufrufe. Deine Ausgabe wird unverändert an den neuen Agenten übergeben.
+)PROMPT";
 
 // Session stats for the log: start time and turn count (the turn end line
 // carries the per-turn duration; the shutdown line the session uptime).
@@ -147,13 +186,22 @@ static void reset_chat_stats() {
 // restart the session after every single turn, forever).
 static std::atomic<bool> g_compact_in_restart{0};
 
-static std::string compact_todo_prompt() {
+static std::string compact_prompt() {
     std::lock_guard<std::mutex> l(g_compact_prompt_mtx);
-    return g_compact_todo_prompt;
+    return g_compact_prompt;
 }
 static std::string compact_resume_prompt() {
     std::lock_guard<std::mutex> l(g_compact_prompt_mtx);
     return g_compact_resume_prompt;
+}
+// Human-readable name of the current COMPACT mode (for /set and the log).
+static std::string compact_mode_name() {
+    switch (g_compact_mode.load()) {
+        case 0:  return "compact only on context overflow";
+        case 1:  return "simple (drop old messages)";
+        case 3:  return "LLM auto-compaction";
+        default: return "intelligent session restart";
+    }
 }
 
 // Headless / pipe mode (-p PROMPT or piped stdin): no raw terminal, no
@@ -2708,8 +2756,9 @@ static std::string msg_content_text(const mj::Value& m) {
 }
 
 // Long agentic sessions accumulate history until the context window is
-// exceeded. When the last request used more than ~80% of n_ctx (or the
-// server rejects the prompt as too long), old messages are dropped: a
+// exceeded. When the last request used more than COMPACT_THRESHOLD percent
+// (default 80%) of the window (or the server rejects the prompt as too
+// long), old messages are dropped: a
 // leading system message and the most recent ones are kept, within a
 // budget of ~60% of the context. The cut point is always a user or plain
 // assistant message, so tool_calls/tool-result pairs are never split and
@@ -2718,11 +2767,20 @@ static std::string msg_content_text(const mj::Value& m) {
 // Chars-per-token is 3, not 4: German text, JSON tool arguments and code
 // tokenize denser, and an optimistic estimate leaves the next request over
 // the limit anyway (the "compaction does nothing" case).
+// Context window in tokens: from /props when known, else the CONTEXT_SIZE
+// fallback (0 = unknown).
+static int effective_n_ctx() {
+    int n = g_n_ctx.load();
+    return n > 0 ? n : (int)g_context_size.load();
+}
+
 static size_t trim_messages(std::vector<mj::Value>& msgs, int prompt_n, bool force) {
-    const int n_ctx = g_n_ctx.load();
-    // 64-bit: n_ctx * 4 overflows int for n_ctx above ~536 million.
-    if (!force && (n_ctx <= 0 || (long long)prompt_n * 5 <= (long long)n_ctx * 4)) {
-        return 0; // below 80% of the window (and n_ctx known)
+    const int n_ctx = effective_n_ctx();
+    const int thr = g_compact_threshold.load();
+    // 64-bit: prompt_n * 100 overflows int for huge prompt counts.
+    if (!force && (n_ctx <= 0 ||
+                   (long long)prompt_n * 100 <= (long long)n_ctx * thr)) {
+        return 0; // below the threshold (and n_ctx known)
     }
     if (msgs.size() < 4) return 0; // nothing sensible to trim
     // budget in chars (~3 chars per token; unknown n_ctx -> 16k chars)
@@ -2806,7 +2864,7 @@ static size_t msg_chars(const mj::Value& m) {
 }
 
 // Ask the model to summarize a chunk of conversation (non-streaming POST).
-// Used by the LLM-summarized compaction (COMPACT=1); returns "" on any
+// Used by the LLM-summarized compaction (COMPACT=3); returns "" on any
 // failure, in which case compaction falls back to plain trimming.
 static std::string llm_summarize(const std::vector<mj::Value>& dropped,
                                  const std::string& focus) {
@@ -2857,10 +2915,10 @@ static std::string llm_summarize(const std::vector<mj::Value>& dropped,
 }
 
 // Compact the history in place: drop old messages with the same budget and
-// cut rules as trim_messages - and, in LLM mode (COMPACT=1), replace the
+// cut rules as trim_messages - and, in LLM mode (COMPACT=3), replace the
 // dropped part with a model-generated summary kept as a system message.
 // `focus` (from /compact [focus]) steers the summary; `force` compacts even
-// below the 80% threshold. prompt_n is only used when !force. Returns how
+// below the COMPACT_THRESHOLD percent. prompt_n is only used when !force. Returns how
 // many messages were dropped; `summarized` reports whether a summary was
 // added. Blocks on the network in LLM mode - call from the aux thread or
 // the chat worker, never from the UI loop.
@@ -2875,7 +2933,7 @@ static size_t compact_messages(std::vector<mj::Value>& msgs, int prompt_n,
     std::vector<mj::Value> dropped(msgs.begin(),
                                    msgs.end() - (long)probe.size());
     std::string summary;
-    if (g_compact_mode.load() == 1) {
+    if (g_compact_mode.load() == 3) {
         summary = llm_summarize(dropped, focus);
         summarized = !summary.empty();
     }
@@ -2900,18 +2958,19 @@ static bool compact_restart_session(int prompt_n);
 
 static void trim_history_if_needed(int prompt_n) {
     if (g_compact_in_restart.load()) return; // internal restart turn
-    // At the context threshold: restart the session via TODO.md + a fresh
-    // continuation prompt (default), plain trimming as fallback.
     bool pressure = false;
     {
         std::lock_guard<std::mutex> l(g_msg_mtx);
-        pressure = g_n_ctx.load() > 0 &&
-                   (long long)prompt_n * 5 > (long long)g_n_ctx.load() * 4;
+        const int n_ctx = effective_n_ctx();
+        pressure = n_ctx > 0 &&
+                   (long long)prompt_n * 100 > (long long)n_ctx * g_compact_threshold.load();
     }
-    // COMPACT=1 (LLM-summarized) keeps priority over the session restart.
-    if (pressure && g_compact_restart.load() && g_compact_mode.load() == 0 &&
-        compact_restart_session(prompt_n)) {
-        return;
+    // At the threshold: COMPACT=2 restarts the session, COMPACT=0 leaves the
+    // history alone, everything else trims (COMPACT=3 summarizes first).
+    if (pressure) {
+        int mode = g_compact_mode.load();
+        if (mode == 2 && compact_restart_session(prompt_n)) return;
+        if (mode == 0) return;
     }
     std::lock_guard<std::mutex> l(g_msg_mtx);
     bool summarized = false;
@@ -3538,8 +3597,8 @@ static void run_chat_turn() {
     }
 }
 
-// Context-threshold session restart (see g_compact_restart): the model
-// documents the project state in TODO.md (agentic round, with tools), then
+// Context-threshold session restart (COMPACT=2): the model documents the
+// project state (COMPACT_PROMPT, agentic round with tools), then
 // writes a short continuation prompt; llama-tui clears the session and runs a
 // fresh turn with that prompt. Returns false when the model produced no
 // prompt (then the caller falls back to plain trimming).
@@ -3552,14 +3611,14 @@ static bool compact_restart_session(int prompt_n) {
     }
     if (hist.empty()) return false;
     g_compact_in_restart = true;
-    push_event({"info", "Context threshold - documenting state in TODO.md ..."});
+    push_event({"info", "Context threshold - documenting state ..."});
 
-    // 1. documentation round: full agentic turn with the TODO instruction
+    // 1. documentation round: full agentic turn with the COMPACT_PROMPT
     {
         std::lock_guard<std::mutex> l(g_msg_mtx);
         mj::Value m = mj::mkObj();
         m["role"] = mj::mkStr("user");
-        m["content"] = mj::mkStr(compact_todo_prompt());
+        m["content"] = mj::mkStr(compact_prompt());
         g_messages.push_back(m);
     }
     run_chat_turn();
@@ -3730,7 +3789,7 @@ static const HelpEntry kHelpCommands[] = {
     {"/queue",    "list queued prompts; /queue rm <n> removes one"},
     {"/img",      "attach an image to the next message: /img [filter] (selector), /img <path>, /img clear"},
     {"/save",     "save the chat to chats/<date>/ as .md + resumable .json state (/save X: last X messages, /save X code: last X code blocks)"},
-    {"/compact",  "compact the history now (/compact <focus>: with COMPACT=1 the summary focuses on <focus>); at the context threshold the session restarts via TODO.md + continuation prompt (COMPACT_RESTART, COMPACT_TODO, COMPACT_RESUME)"},
+    {"/compact",  "compact the history now (/compact <focus>: with COMPACT=3 the summary focuses on <focus>); COMPACT: 0 overflow only, 1 simple, 2 intelligent session restart via COMPACT_PROMPT + COMPACT_RESUME (default), 3 LLM auto-compaction"},
     {"/load",     "resume a session: /load <path to a chat .json or .md export> (also: --load at startup)"},
     {"/clear",    "delete chat history, queue and screen; re-load .env, mcp.json and CLAUDE.md/AGENTS.md like a fresh start"},
     {"/quit",     "exit the app"},
@@ -3783,11 +3842,17 @@ static void show_settings() {
     add_line("  TOOL_WRITE_KB   = " + std::to_string(g_tool_write_kb.load()) + " KB", 36);
     add_line("  IMAGE_KB        = " + std::to_string(g_image_kb.load()) + " KB", 36);
     add_line("  MAX_TOOL_ROUNDS = " + std::to_string(g_max_tool_rounds.load()), 36);
-    add_line("  COMPACT_RESTART = " + std::to_string(g_compact_restart.load()) +
-             " (session restart via TODO.md at the context threshold)", 36);
+    add_line("  CONTEXT_SIZE    = " +
+             (g_context_size.load() > 0
+                  ? std::to_string(g_context_size.load()) + " tokens (fallback when /props reports no n_ctx)"
+                  : std::string("(no fallback: from /props only)")), 36);
+    // The COMPACT settings stay together: mode, threshold, then the prompts.
+    add_line(std::string("  COMPACT         = ") + compact_mode_name(), 36);
+    add_line("  COMPACT_THRESHOLD = " + std::to_string(g_compact_threshold.load()) +
+             " % of the context window", 36);
     {
         std::lock_guard<std::mutex> l(g_compact_prompt_mtx);
-        add_line("  COMPACT_TODO    = " + utf8_truncate(g_compact_todo_prompt, 60) + "...", 36);
+        add_line("  COMPACT_PROMPT  = " + utf8_truncate(g_compact_prompt, 60) + "...", 36);
         add_line("  COMPACT_RESUME  = " + utf8_truncate(g_compact_resume_prompt, 60) + "...", 36);
     }
     add_line("  CONNECT_TIMEOUT = " + std::to_string(http_connect_timeout()) + " s", 36);
@@ -3796,8 +3861,6 @@ static void show_settings() {
              (g_scrollback.load() == 0 ? " (unlimited)" : " lines"), 36);
     add_line("  LOOP_REPEAT     = " + std::to_string(g_loop_repeat.load()) +
              (g_loop_repeat.load() < 2 ? " (off)" : ""), 36);
-    add_line(std::string("  COMPACT         = ") +
-             (g_compact_mode.load() == 1 ? "llm summary" : "simple"), 36);
     add_line("  LOOP_NUDGE       = " + get_loop_nudge(), 36);
     std::string ca = http_ca_bundle();
     add_line("  CA_BUNDLE       = " + (ca.empty() ? std::string("(auto)") : ca), 36);
@@ -3859,25 +3922,37 @@ static void handle_set(const std::string& arg) {
         return;
     }
 
-    if (name == "COMPACT_TODO" || name == "COMPACT_RESUME") {
+    if (name == "COMPACT_PROMPT" || name == "COMPACT_RESUME") {
         std::lock_guard<std::mutex> l(g_compact_prompt_mtx);
-        if (name == "COMPACT_TODO") g_compact_todo_prompt = value;
+        if (name == "COMPACT_PROMPT") g_compact_prompt = value;
         else g_compact_resume_prompt = value;
         add_line(name + " updated (" + std::to_string(value.size()) + " chars)", 32);
+        return;
+    }
+    if (name == "COMPACT") { // 0 = overflow only, 1 = simple, 2 = restart, 3 = llm summary
+        long n;
+        if (!parse_set_long(value, n) || n < 0 || n > 3) {
+            add_line("Invalid value for COMPACT: '" + value +
+                     "' (expected 0=overflow only, 1=simple, 2=restart, 3=llm summary)", 31); // names shown via compact_mode_name()
+            return;
+        }
+        g_compact_mode = (int)n;
+        add_line("COMPACT = " + std::to_string(n) + " (" + compact_mode_name() + ")", 32);
         return;
     }
 
     bool numeric = (name == "HTTP_TIMEOUT" || name == "TOOL_TIMEOUT" || name == "TOOL_READ_KB" ||
                     name == "TOOL_WRITE_KB" || name == "IMAGE_KB" || name == "MAX_TOOL_ROUNDS" ||
                     name == "CONNECT_TIMEOUT" || name == "SSE_TIMEOUT" || name == "SCROLLBACK" ||
-                    name == "LOOP_REPEAT" || name == "INSECURE" || name == "COMPACT" ||
-                    name == "COMPACT_RESTART");
+                    name == "LOOP_REPEAT" || name == "INSECURE" ||
+                    name == "CONTEXT_SIZE" || name == "COMPACT_THRESHOLD");
     if (!numeric) { add_line("Unknown setting: " + name + " (see /help)", 31); return; }
 
     // SCROLLBACK and LOOP_REPEAT accept 0 (unlimited / guard off);
-    // INSECURE and COMPACT accept 0/1.
+    // INSECURE accepts 0/1.
     long min_val = (name == "SCROLLBACK" || name == "LOOP_REPEAT" ||
-                    name == "INSECURE" || name == "COMPACT" || name == "COMPACT_RESTART" ||
+                    name == "INSECURE" || name == "CONTEXT_SIZE" ||
+                    name == "COMPACT_THRESHOLD" ||
                     name == "TOOL_READ_KB" || name == "TOOL_WRITE_KB" ||
                     name == "IMAGE_KB") ? 0 : 1;
     long n;
@@ -3897,11 +3972,17 @@ static void handle_set(const std::string& arg) {
     else if (name == "SCROLLBACK") g_scrollback = (size_t)n;
     else if (name == "LOOP_REPEAT") g_loop_repeat = n;
     else if (name == "INSECURE") http_set_insecure(n != 0);
-    else if (name == "COMPACT") g_compact_mode = (n != 0) ? 1 : 0;
-    else if (name == "COMPACT_RESTART") g_compact_restart = (n != 0) ? 1 : 0;
+    else if (name == "CONTEXT_SIZE") g_context_size = n;
+    else if (name == "COMPACT_THRESHOLD") {
+        if (n < 1 || n > 100) {
+            add_line("Invalid value for COMPACT_THRESHOLD: '" + value +
+                     "' (expected 1-100)", 31);
+            return;
+        }
+        g_compact_threshold = (int)n;
+    }
     std::string suffix = (name == "SCROLLBACK" && n == 0) ? " (unlimited)"
-                       : (name == "LOOP_REPEAT" && n < 2) ? " (off)"
-                       : (name == "COMPACT" && n != 0) ? " (llm summary)" : "";
+                       : (name == "LOOP_REPEAT" && n < 2) ? " (off)" : "";
     add_line(name + " = " + std::to_string(n) + suffix, 32);
 }
 
@@ -4326,7 +4407,7 @@ static void run_command(const std::string& cmd) {
         return;
     }
     if (cmd == "/compact" || cmd.compare(0, 9, "/compact ") == 0) {
-        // Manual compaction. COMPACT=1 summarizes the dropped messages with
+        // Manual compaction. COMPACT=3 summarizes the dropped messages with
         // the model first (the optional argument steers the summary); the LLM
         // call blocks, so it runs as an aux job.
         std::string focus = (cmd.size() > 9) ? trim_ws(cmd.substr(9)) : std::string();
@@ -5088,6 +5169,11 @@ static void print_usage() {
         "  LLAMA_TUI_IMAGE_KB=        max image size for read_image and /img in KB\n"
         "                             (default 8192, 0=unlimited)\n"
         "  LLAMA_TUI_MAX_TOOL_ROUNDS= tool rounds per chat turn (default 300)\n"
+        "  LLAMA_TUI_CONTEXT_SIZE=   fallback context window in tokens for servers\n"
+        "                            that do not report n_ctx via /props (plain\n"
+        "                            OpenAI-compatible APIs; default 512K, 0 = none)\n"
+        "  LLAMA_TUI_COMPACT_THRESHOLD= percentage of the context window that\n"
+        "                            triggers compaction (default 80, 1-100)\n"
         "  LLAMA_TUI_CONNECT_TIMEOUT= TCP connect timeout in s (default 30)\n"
         "  LLAMA_TUI_SSE_TIMEOUT=     chat stream deadline in s (default 1800)\n"
         "  LLAMA_TUI_SCROLLBACK=      max chat lines kept (default 50000, 0=unlimited)\n"
@@ -5099,8 +5185,17 @@ static void print_usage() {
         "  LLAMA_TUI_INSECURE=        1 = skip TLS verification (self-signed servers)\n"
         "  LLAMA_TUI_CONTEXT_FILE=    load this file as project context instead of\n"
         "                             CLAUDE.md + AGENTS.md (/dev/null disables it)\n"
-        "  LLAMA_TUI_COMPACT=         1 = LLM-summarized compaction (the dropped\n"
-        "                             messages are summarized first, default 0 = simple)\n"
+        "  LLAMA_TUI_COMPACT=         compaction mode: 0 = compact only on context\n"
+        "                             overflow, 1 = simple (drop old messages),\n"
+        "                             2 = intelligent session restart (default),\n"
+        "                             3 = LLM auto-compaction (dropped messages\n"
+        "                             summarized first, kept as a system message)\n"
+        "  LLAMA_TUI_COMPACT_PROMPT=  instruction for the model at the context\n"
+        "                             threshold: secure/document the state (default:\n"
+        "                             see g_compact_prompt)\n"
+        "  LLAMA_TUI_COMPACT_RESUME=  instruction for the model to write the prompt\n"
+        "                             the fresh session continues with (default: see\n"
+        "                             g_compact_resume_prompt)\n"
         "  LLAMA_TUI_MCP_CONFIG=      path to an additional MCP server config (merged\n"
         "                             after ~/.config/llama-tui/mcp.json and\n"
         "                             ./mcp.json; later files override earlier ones)\n"
@@ -5309,16 +5404,13 @@ int main(int argc, char** argv) {
         long n = std::strtol(lr, &end, 10);
         if (end != lr && *end == '\0' && n >= 0) g_loop_repeat = n; // 0 = off
     }
-    if (const char* ct = std::getenv("LLAMA_TUI_COMPACT_TODO")) {
+    if (const char* cp = std::getenv("LLAMA_TUI_COMPACT_PROMPT")) {
         std::lock_guard<std::mutex> l(g_compact_prompt_mtx);
-        g_compact_todo_prompt = ct;
+        g_compact_prompt = cp;
     }
     if (const char* cr = std::getenv("LLAMA_TUI_COMPACT_RESUME")) {
         std::lock_guard<std::mutex> l(g_compact_prompt_mtx);
         g_compact_resume_prompt = cr;
-    }
-    if (const char* cx = std::getenv("LLAMA_TUI_COMPACT_RESTART")) {
-        g_compact_restart = (std::string(cx) != "0") ? 1 : 0;
     }
     if (const char* ln = std::getenv("LLAMA_TUI_LOOP_NUDGE")) {
         std::lock_guard<std::mutex> l(g_nudge_mtx);
@@ -5331,7 +5423,15 @@ int main(int argc, char** argv) {
         http_set_insecure(v == "1" || v == "true" || v == "yes" || v == "on");
     }
     if (const char* k = std::getenv("LLAMA_TUI_API_KEY")) g_api_key = k;
-    g_compact_mode = (env_long("LLAMA_TUI_COMPACT", 0) != 0) ? 1 : 0;
+    g_context_size = env_long("LLAMA_TUI_CONTEXT_SIZE", 512 * 1024);
+    {
+        long t = env_long("LLAMA_TUI_COMPACT_THRESHOLD", 80);
+        g_compact_threshold = (int)std::max(1L, std::min(100L, t));
+    }
+    if (std::getenv("LLAMA_TUI_COMPACT")) {
+        long n = env_long("LLAMA_TUI_COMPACT", 2);
+        g_compact_mode = (int)std::max(0L, std::min(3L, n));
+    }
 
     // .env files (user home, then the project directory) before anything
     // reads the environment; LLAMA_TUI_MCP_DOCKER is the one global docker

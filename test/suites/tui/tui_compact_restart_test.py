@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""The /compact session restart at the context threshold: the model documents
+"""The COMPACT=2 session restart at the context threshold: the model documents
 the state in TODO.md (built-in write_file via docker), writes a continuation
 prompt, and llama-tui clears the session and continues with that prompt.
-COMPACT_RESTART=0 falls back to plain trimming.
+COMPACT=1 falls back to plain trimming.
 """
 import os
 import stat
@@ -63,7 +63,7 @@ def main() -> int:
                      text.count("done after") >= 2)
 
         # ---- restart off: plain trimming, no TODO.md
-        text2, todo2 = run(tmp, {"LLAMA_TUI_COMPACT_RESTART": "0"}, checks, "b")
+        text2, todo2 = run(tmp, {"LLAMA_TUI_COMPACT": "1"}, checks, "b")
         checks.check("restart off: no TODO.md", not os.path.exists(todo2))
         checks.expect_in("restart off: no restart line", "done after", text2)
         checks.check("restart off: single turn", text2.count("done after") == 1)

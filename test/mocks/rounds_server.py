@@ -3,9 +3,9 @@
 
 - No server tools (/tools = []), so the client injects its built-ins
   (write_file & co. via docker exec).
-- Chat: while the last user message is the TODO instruction, answer with a
-  write_file tool call (the model documents the state); while it is the
-  continuation-prompt instruction, answer with the fixed resume prompt text;
+- Chat: while the last user message is the COMPACT_PROMPT instruction, answer
+  with a write_file tool call (the model documents the state); while it is the
+  COMPACT_RESUME instruction, answer with the fixed resume prompt text;
   otherwise do ROUNDS step-tool rounds, then a final answer.
 - n_ctx is tiny (16) so the context threshold trips immediately.
 """
@@ -16,8 +16,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8103
 ROUNDS = int(sys.argv[2]) if len(sys.argv) > 2 else 8
 
-TODO_MARK = "Document the current project state"
-RESUME_MARK = "continuation prompt"
+TODO_MARK = "Dokumentiere den Stand"
+RESUME_MARK = "neu gestartet wirst"
 RESUME_TEXT = "CWD=/work - see TODO.md - open: finish the parser - next: write tests"
 
 

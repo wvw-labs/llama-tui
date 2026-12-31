@@ -24,8 +24,10 @@ BIN = "llama-tui-dynamic"
 
 # ---------------------------------------------------------------- 1. context trimming
 def test_context_trim(checks: Checks) -> None:
+    # COMPACT=1 (simple): this test covers plain trimming; the session
+    # restart at the threshold is covered by tui_compact_restart_test.py.
     with Server("trim_server.py") as url:
-        with TuiApp(BIN, url=url) as tui:
+        with TuiApp(BIN, url=url, env={"LLAMA_TUI_COMPACT": "1"}) as tui:
             tui.pump(1.0)
             tui.send_line("hello")
             tui.pump(1.5)

@@ -65,22 +65,27 @@ with `make screenshots-live` / `python3 test/tools/capture_screenshots.py
   via `POST /tools` (`{"tool": ..., "params": {...}}`) and returns the result
   as a `role: "tool"` message. The conversation then continues automatically
   (up to `LLAMA_TUI_MAX_TOOL_ROUNDS` rounds, default 300).
-- **Context compaction / session restart**: when a request uses more than ~80% of `n_ctx`
-  (reported via `timings.prompt_n` or `usage.prompt_tokens`), the default is a
-  **session restart**: the model documents the project state in `TODO.md`
-  (one short bullet per open item, decision and next step), writes a short
-  continuation prompt (CWD, TODO.md, open work, next step), and llama-tui
-  clears the session and continues with that prompt. Both instructions are
-  customizable via `LLAMA_TUI_COMPACT_TODO` / `LLAMA_TUI_COMPACT_RESUME`
-  (or `/set COMPACT_TODO=...`, `/set COMPACT_RESUME=...`);
-  `LLAMA_TUI_COMPACT_RESTART=0` falls back to plain trimming (old messages
-  dropped between turns and between tool rounds, keeping the system prompt
-  and the most recent messages; on a context-exhausted rejection the client
-  trims harder and retries). `/compact [focus]` compacts on demand, and with
-  `COMPACT=1` the dropped messages are summarized by the model first and the
-  summary is kept as a system message - so a 2-hour session does not forget
-  why a file was modified 40 tool rounds ago (`/compact <focus>` steers the
-  summary).
+- **Context compaction / session restart**: when a request uses more than
+  `COMPACT_THRESHOLD` percent (default 80%) of the context window (tokens used
+  reported via `timings.prompt_n` or `usage.prompt_tokens`), `COMPACT` decides
+  what happens. The window size comes from the llama.cpp server's `/props`;
+  plain OpenAI-compatible APIs do not expose it, so `LLAMA_TUI_CONTEXT_SIZE`
+  (or `/set CONTEXT_SIZE=...`, in tokens; default 512K, `0` = no fallback)
+  serves as the fallback. With no window known at all, compaction stays
+  reactive (`COMPACT=0` behaviour: trim + retry once the server rejects).
+  `COMPACT` values: `0` = compact only on context overflow (nothing
+  proactively; on a server-side rejection the client trims harder and
+  retries), `1` = simple (old messages dropped between turns and between tool
+  rounds, keeping the system prompt and the most recent messages),
+  `2` = **intelligent session restart** (default): the model
+  documents the project state (TODO.md, agentsboard, notes - wherever the
+  project keeps it), writes a short continuation prompt, and llama-tui clears
+  the session and continues with that prompt, `3` = LLM-summarized (the dropped
+  messages are summarized first and the summary is kept as a system message -
+  so a 2-hour session does not forget why a file was modified 40 tool rounds
+  ago). The two restart instructions are customizable via
+  `LLAMA_TUI_COMPACT_PROMPT` / `LLAMA_TUI_COMPACT_RESUME` (or
+  `/set COMPACT_PROMPT=...`, `/set COMPACT_RESUME=...`).
 - **Self-healing requests**: a request the server rejects (HTTP 400/5xx parse
   error, dangling `tool_calls` without results) is repaired automatically: the
   poisoned newest message is dropped and the round retried (bounded, 8 per
@@ -183,8 +188,10 @@ with `make screenshots-live` / `python3 test/tools/capture_screenshots.py
   the buffer is bounded (`LLAMA_TUI_SCROLLBACK`, default 50000 lines) so long
   sessions do not grow without bound.
 - **Long agentic sessions**: when the context window is exceeded (the last
-  request used > 80% of `n_ctx`), old messages are dropped automatically
-  (system prompt and recent messages are kept) so sessions can run for hours.
+  request used more than `COMPACT_THRESHOLD` percent, default 80%, of the
+  window), old messages are dropped automatically (system prompt and recent
+  messages are kept) so sessions can run for hours - see the compaction
+  section above for the modes.
 - **Project context** (`CLAUDE.md` / `AGENTS.md`): at startup both files are
   read from the working directory (if present) and injected as a leading
   system message – like Claude Code does with its `CLAUDE.md`. Each loaded
@@ -307,6 +314,8 @@ git diff | ./llama-tui -p "Review this diff and fix any bugs using edit_file"
 | `LLAMA_TUI_TOOL_WRITE_KB`  | `128`   | max content size `write_file` accepts and `edit_file`'s `new_text` – rejected before the container is spawned (`0` = unlimited) |
 | `LLAMA_TUI_IMAGE_KB`      | `8192`  | max image size (encoded) for `read_image` and `/img` – own cap, much larger than the text caps (`0` = unlimited) |
 | `LLAMA_TUI_MAX_TOOL_ROUNDS` | `300`   | tool-call rounds per chat turn         |
+| `LLAMA_TUI_CONTEXT_SIZE`    | `524288` (512K) | fallback context window in tokens for servers that do not report `n_ctx` via `/props` (plain OpenAI-compatible APIs do not expose the window size); `0` = no fallback |
+| `LLAMA_TUI_COMPACT_THRESHOLD` | `80`  | percentage of the context window that triggers compaction (`1`-`100`) |
 | `LLAMA_TUI_CONNECT_TIMEOUT` | `30`    | TCP connect timeout in s               |
 | `LLAMA_TUI_SSE_TIMEOUT`     | `1800`  | overall deadline of one chat stream in s |
 | `LLAMA_TUI_SCROLLBACK`      | `50000` | max chat lines kept in the scrollback (`0` = unlimited) |
@@ -316,7 +325,9 @@ git diff | ./llama-tui -p "Review this diff and fix any bugs using edit_file"
 | `LLAMA_TUI_INSECURE`        | –       | `1` = skip TLS verification (self-signed servers; `curl -k` semantics) |
 | `LLAMA_TUI_DEBUG_REQUESTS`  | –       | append every chat request (JSON per line) to this file |
 | `LLAMA_TUI_CONTEXT_FILE`    | –       | load this file as project context instead of `CLAUDE.md` + `AGENTS.md` (`/dev/null` disables it) |
-| `LLAMA_TUI_COMPACT`         | `0`     | `1` = LLM-summarized compaction (the dropped messages are summarized first and kept as a system message) |
+| `LLAMA_TUI_COMPACT`         | `2`     | compaction mode at the context threshold: `0` = compact only on context overflow, `1` = simple (drop old messages), `2` = intelligent session restart via `COMPACT_PROMPT` + `COMPACT_RESUME`, `3` = LLM auto-compaction (the dropped messages are summarized first and kept as a system message) |
+| `LLAMA_TUI_COMPACT_PROMPT`  | built-in | instruction for the model at the context threshold: secure/document the state (default: German built-in prompt) |
+| `LLAMA_TUI_COMPACT_RESUME`  | built-in | instruction for the model to write the prompt the fresh session continues with |
 | `LLAMA_TUI_MCP_CONFIG`      | –       | additional MCP server config, merged last (after `~/.config/llama-tui/mcp.json` and `./mcp.json`; later files override earlier ones) |
 | `.env` files                | –       | `KEY=VALUE` files for the `LLAMA_TUI_*` settings, loaded from `~/.config/llama-tui/.env` and `./.env` (project overrides home; real environment variables win) |
 | `LLAMA_TUI_MCP_DOCKER`      | –       | docker container the stdio MCP servers run in (required for stdio; per call `docker exec -i <container> …`) |
@@ -408,10 +419,10 @@ llama-server -m model.gguf --jinja --tools all
 | `/queue`             | list the queued prompts (`/queue rm <n>` removes one) |
 | `/img`               | attach an image to the next message: `/img` (browser over the CWD), `/img <filter>` (filtered browser), `/img <path>` (attach directly), `/img clear` (drop pending images) |
 | `/save`              | save the chat to `chats/<date>/` as `.md` + resumable `.json` state file (`/save X`: last `X` messages, `/save X code`: last `X` code blocks, `/save code`: all code blocks) |
-| `/compact`           | compact the history now; `/compact <focus>` steers the LLM summary (`COMPACT=1`) |
+| `/compact`           | compact the history now; `/compact <focus>` steers the LLM summary (`COMPACT=3`) |
 | `/load <path>`       | resume a session: load a `/save` `.json` state file or a markdown chat export |
 | `/set`               | list the current settings                     |
-| `/set NAME=value`    | change a setting at runtime: `URL`, `API_KEY`, `HTTP_TIMEOUT`, `TOOL_TIMEOUT`, `TOOL_READ_KB`, `TOOL_WRITE_KB`, `IMAGE_KB`, `MAX_TOOL_ROUNDS`, `CONNECT_TIMEOUT`, `SSE_TIMEOUT`, `SCROLLBACK`, `LOOP_REPEAT`, `LOOP_NUDGE`, `CA_BUNDLE`, `INSECURE`, `COMPACT` (case-insensitive, optional `LLAMA_TUI_` prefix; `URL` reconnects, `/set API_KEY=` stays out of the input history) |
+| `/set NAME=value`    | change a setting at runtime: `URL`, `API_KEY`, `HTTP_TIMEOUT`, `TOOL_TIMEOUT`, `TOOL_READ_KB`, `TOOL_WRITE_KB`, `IMAGE_KB`, `MAX_TOOL_ROUNDS`, `CONNECT_TIMEOUT`, `SSE_TIMEOUT`, `SCROLLBACK`, `LOOP_REPEAT`, `LOOP_NUDGE`, `CA_BUNDLE`, `INSECURE`, `CONTEXT_SIZE`, `COMPACT` (0-3), `COMPACT_THRESHOLD`, `COMPACT_PROMPT`, `COMPACT_RESUME` (case-insensitive, optional `LLAMA_TUI_` prefix; `URL` reconnects, `/set API_KEY=` stays out of the input history) |
 | `/clear`             | delete chat history, `/run` queue and screen; re-load `.env`, `mcp.json` and `CLAUDE.md`/`AGENTS.md` like a fresh start |
 | `/quit` `/q` `/exit` | exit the app                                  |
 
@@ -502,8 +513,8 @@ LLAMA_LIVE_URL=http://myhost:8080 make test
 | `suites/tui/tui_queue_test.py`      | `/run` prompt queue: fresh contexts, `/queue`, `/queue rm`, CTRL+C, `/clear` |
 | `suites/tui/tui_save_test.py`       | `/save`: whole chat, last X messages, last X code blocks, `chats/<date>/` folder, argument validation |
 | `suites/tui/tui_headless_test.py`   | headless / pipe mode: `-p PROMPT`, piped stdin, `git diff \| llama-tui -p`, exit codes, `--load` |
-| `suites/tui/tui_compact_test.py`    | `/compact` and `COMPACT`: simple vs LLM-summarized compaction, focus forwarding, summary kept as system message |
-| `suites/tui/tui_compact_restart_test.py` | session restart at the context threshold: TODO.md documented via built-in write_file, continuation prompt starts the fresh session, `COMPACT_RESTART=0` falls back to trimming |
+| `suites/tui/tui_compact_test.py`    | `/compact` and `COMPACT`: simple vs LLM auto-compaction, focus forwarding, summary kept as system message, `CONTEXT_SIZE` fallback when `/props` reports no `n_ctx` |
+| `suites/tui/tui_compact_restart_test.py` | session restart at the context threshold (`COMPACT=2`): state documented via built-in write_file, continuation prompt starts the fresh session, `COMPACT=1` falls back to trimming |
 | `suites/tui/tui_load_test.py`       | session resume: `/save` JSON state file, `--load` at startup, `/load` for `.json` and `.md` |
 | `suites/tui/live_server_test.py`    | connection, `/props` and a chat turn against a **real** server (skipped if unreachable) |
 | `suites/tui/stress_pty_test.py`     | measures the render rate while streaming (informational) |
