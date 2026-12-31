@@ -130,6 +130,18 @@ static std::atomic<int> g_compact_restart{1};
 // carries the per-turn duration; the shutdown line the session uptime).
 static long long g_session_start_ms = 0;
 static std::atomic<int> g_turn_count{0};
+// Per-chat stats for the bottom bar. Tool calls and tokens are counters
+// reset on /clear, /load, the compact session restart and every fresh-context
+// queue turn (each queued prompt starts a new chat). Message counts are
+// derived from g_messages at render time, so they always match the history
+// ("current chat") even after a restart dropped the counters.
+static std::atomic<int> g_chat_tool_calls{0};
+static std::atomic<long long> g_chat_tokens{0}; // prompt + completion tokens
+
+static void reset_chat_stats() {
+    g_chat_tool_calls = 0;
+    g_chat_tokens = 0;
+}
 // Set while compact_restart_session() runs its internal turns: those turns
 // must not re-trigger the threshold check (else a small context window would
 // restart the session after every single turn, forever).
@@ -1528,6 +1540,29 @@ static void render() {
     }
     std::string bottom = state;
     if (g_perf != "Performance: -") bottom += " · " + g_perf;
+    // Per-chat stats: user/total messages, tool calls vs the round limit,
+    // tokens used in this chat (reset with the history).
+    size_t n_msgs = 0, n_user = 0;
+    {
+        std::lock_guard<std::mutex> l(g_msg_mtx);
+        n_msgs = g_messages.size();
+        for (const auto& m : g_messages) {
+            const mj::Value* r = m.find("role");
+            if (r && r->is_string() && r->str == "user") n_user++;
+        }
+    }
+    bottom += " · " + std::to_string(n_user) + "u/" +
+              std::to_string(n_msgs) + "msg";
+    bottom += " · " + std::to_string(g_chat_tool_calls.load()) + "/" +
+              std::to_string(g_max_tool_rounds.load()) + " tools";
+    {
+        long long ct = g_chat_tokens.load();
+        char buf[24];
+        if (ct >= 100000) snprintf(buf, sizeof(buf), "%lldk", ct / 1000);
+        else if (ct >= 1000) snprintf(buf, sizeof(buf), "%.1fk", ct / 1000.0);
+        else snprintf(buf, sizeof(buf), "%lld", ct);
+        bottom += std::string(" · ") + buf + " tok";
+    }
     rows.push_back({bottom, 37, false, true, false});
 
     // input line: "> " + a window of the input around the cursor
@@ -3390,6 +3425,7 @@ static void run_chat_turn() {
         // execute tools via POST /tools (no confirmation - by design)
         for (const auto& tc : calls) {
             push_event({"tool", tc.name + (tc.args == "{}" ? "" : " " + tc.args)});
+            g_chat_tool_calls.fetch_add(1);
 
             std::string result;
             mj::Value params;
@@ -3482,6 +3518,8 @@ static void run_chat_turn() {
                completed ? 1 : 0, fail_reason.c_str(), tokens, turn_prompt_tokens,
                turn_chunks, tps, now_ms() - t_turn_start);
         g_turn_count.fetch_add(1);
+        g_chat_tokens += (turn_prompt_tokens > 0 ? turn_prompt_tokens : 0) +
+                         (turn_completion_tokens > 0 ? turn_completion_tokens : 0);
         std::string s = "last: " + std::to_string(tokens) + " tok";
         if (tps > 0) {
             char buf[32];
@@ -3588,6 +3626,7 @@ static bool compact_restart_session(int prompt_n) {
         m["role"] = mj::mkStr("user");
         m["content"] = mj::mkStr(resume);
         g_messages.push_back(m);
+        reset_chat_stats();
     }
     push_event({"info", "Session restarted - continuing with: " +
                  utf8_truncate(resume, 120)});
@@ -3647,6 +3686,7 @@ static void chat_worker_run(bool queued) {
             msg["role"] = mj::mkStr("user");
             msg["content"] = mj::mkStr(next);
             g_messages.push_back(msg);
+            reset_chat_stats();
         }
         push_event({"info", "You: " + next});
         run_chat_turn();
@@ -4226,6 +4266,7 @@ static bool do_load_session(const std::string& path, std::string& err) {
     g_messages.clear();
     if (!has_sys && !g_context_text.empty()) g_messages.push_back(make_system(g_context_text));
     g_messages.insert(g_messages.end(), loaded.begin(), loaded.end());
+    reset_chat_stats();
     return true;
 }
 
@@ -4267,6 +4308,7 @@ static void run_command(const std::string& cmd) {
             std::lock_guard<std::mutex> l(g_msg_mtx);
             g_messages.clear();
         }
+        reset_chat_stats();
         // Reinstate everything a fresh start would load: .env files, the MCP
         // servers (mcp.json) and the project context (CLAUDE.md/AGENTS.md -
         // load_context_files re-reads them and re-inserts the system message).
