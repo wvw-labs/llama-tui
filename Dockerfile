@@ -35,8 +35,10 @@ RUN make deps && make -j"$(nproc)" release
 
 # Test stage: runs the whole suite (make test) in the build environment.
 # CI builds --target test so a red suite fails the pipeline.
+# imagemagick: the TUI image tests generate test fixtures with `magick` and
+# the app's webp->png conversion path needs a real converter present.
 FROM build AS test
-RUN apk add --no-cache python3
+RUN apk add --no-cache python3 imagemagick
 RUN make test
 
 # Runtime image: the binaries are static (no runtime libs needed); only the

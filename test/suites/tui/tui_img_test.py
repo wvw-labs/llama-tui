@@ -215,7 +215,7 @@ def main() -> int:
         bigs = []
         for i in (1, 2, 3):
             p = os.path.join(tmp, "big%d.png" % i)
-            subprocess.run(["magick", "-size", "1055x1491", "plasma:fractal",
+            subprocess.run([conv, "-size", "1055x1491", "plasma:fractal",
                             "+noise", "Random", "-attenuate", "0.1", "-depth", "8",
                             p], check=True)
             bigs.append(p)
