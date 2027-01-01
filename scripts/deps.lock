@@ -1,0 +1,18 @@
+# Pinned build dependencies (T27): "<filename> <sha256>".
+# fetch-deps.sh downloads exactly these artifacts from the Alpine edge repo
+# (or the upstream release) and refuses anything whose sha256 differs.
+# Bump deliberately: re-download, re-hash, update this file.
+brotli-static-1.2.1-r0.apk 59c1084c2c52a0a78ecc37086799a6bd7dc8f61a346c87739f2af17e3a24ae83
+c-ares-dev-1.34.9-r0.apk 652b93c11de959ec47ef489be795cb399671ee993b187c0d610f674c28e702cd
+curl-dev-8.24.0-r0.apk f6ccdbb89e67a3840cc86782f003ebdc5f750e711761c5edf2235b3712405c65
+curl-static-8.24.0-r0.apk e9f692a6974fa22cd0e0288593af6be9da461054d8977d879715328e63266d43
+libidn2-static-2.3.8-r0.apk 8082395467ddb7e18bd287d0793310f9083859b061addb5b36acfeade0c5c2d2
+libpsl-static-0.21.5-r3.apk b402119f1c92976e8c0796d8e656097720fe80174d42ad51e161e37f92e79cbc
+libunistring-static-1.4.2-r0.apk 50a8827a187ea87b1a3cfe9691febd12ee759ef89f135a5a12f77e66b636da88
+nghttp2-static-1.71.0-r0.apk d7cf1f010e773ee2744115324a7556ec87f7c338b37339c2b420e19f5d9d1418
+perl-5.44.0-r0.apk 2780f7a74305ebb15c8c65f96c6ae0565ca476f822da3dd9bf76277ba18f51d7
+zlib-static-1.4-r0.apk 067332c12215abcb6c9aa4ff868e71ca39cfbd068543e8344a08dde3e7247a0a
+zstd-static-1.6.0-r1.apk 53c22c1214beea84a93d57437757996ede1ff06f311fbd89f006d773e2b36c65
+zstd-1.5.7.tar.gz eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
+libpsl-0.21.5.tar.gz 1dcc9ceae8b128f3c0b3f654decd0e1e891afc6ff81098f227ef260449dae208
+openssl-3.5.10.tar.gz 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
