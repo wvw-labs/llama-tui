@@ -648,6 +648,8 @@ static mj::Value make_system(const std::string& text) {
 // shipping ./.env must not be able to inject LD_PRELOAD (or any other
 // process-wide variable) into every child process (docker, sh, convert).
 // Anything else has to go through the real environment or /set.
+static void apply_env_settings(); // defined below, next to main()
+
 static void load_dotenv_files() {
     // Names a previous .env load set (so a later file may override them,
     // while real environment variables stay untouched).
@@ -3643,6 +3645,11 @@ static bool compact_restart_session(int prompt_n) {
     }
     if (hist.empty()) return false;
     g_compact_in_restart = true;
+    // T07: RAII guard - the flag must come back down on EVERY exit path:
+    // the empty-continuation fallback below returns false early, and a
+    // throwing run_chat_turn() would leave the flag set, disabling
+    // compaction for the rest of the session.
+    struct Guard { ~Guard() { g_compact_in_restart = false; } } guard;
     push_event({"info", "Context threshold - documenting state ..."});
 
     // 1. documentation round: full agentic turn with the COMPACT_PROMPT
@@ -3722,8 +3729,7 @@ static bool compact_restart_session(int prompt_n) {
     push_event({"info", "Session restarted - continuing with: " +
                  utf8_truncate(resume, 120)});
     run_chat_turn();
-    g_compact_in_restart = false;
-    return true;
+    return true; // guard resets g_compact_in_restart
 }
 
 // The worker loop. A turn started by ENTER (queued == false) runs the current
@@ -4422,10 +4428,12 @@ static void run_command(const std::string& cmd) {
             g_messages.clear();
         }
         reset_chat_stats();
-        // Reinstate everything a fresh start would load: .env files, the MCP
-        // servers (mcp.json) and the project context (CLAUDE.md/AGENTS.md -
-        // load_context_files re-reads them and re-inserts the system message).
+        // Reinstate everything a fresh start would load: .env files (and
+        // the settings they carry - T06), the MCP servers (mcp.json) and the
+        // project context (CLAUDE.md/AGENTS.md - load_context_files re-reads
+        // them and re-inserts the system message).
         load_dotenv_files();
+        apply_env_settings();
         load_mcp_config(true);
         load_context_files();
         g_pending_images.clear();
@@ -5391,16 +5399,11 @@ static int run_headless(const std::string& prompt, const std::string& load_path)
     return g_headless_failed ? 1 : 0;
 }
 
-int main(int argc, char** argv) {
-    // UTF-8 aware wcwidth() on glibc; musl does not need it but it is harmless
-    std::setlocale(LC_CTYPE, "");
-
-    // SIGPIPE must not kill the app: child processes (docker exec, MCP stdio
-    // servers) may exit before their stdin was fully read; the write loops
-    // then report EPIPE and handle it. Children reset it to SIG_DFL before
-    // execvp (they should die on it like any normal command).
-    signal(SIGPIPE, SIG_IGN);
-
+// T06: every LLAMA_TUI_* setting, read from the environment. Called AFTER
+// load_dotenv_files() (startup and /clear) so values from the .env files
+// apply like real environment variables - before, the settings were read
+// first and the .env files were simply ignored.
+static void apply_env_settings() {
     // Configurable limits/timeouts (defaults in parentheses):
     //   LLAMA_TUI_HTTP_TIMEOUT=      info fetch timeout (10 s)
     //   LLAMA_TUI_TOOL_TIMEOUT=      tool execution timeout (120 s)
@@ -5461,6 +5464,7 @@ int main(int argc, char** argv) {
         http_set_insecure(v == "1" || v == "true" || v == "yes" || v == "on");
     }
     if (const char* k = std::getenv("LLAMA_TUI_API_KEY")) g_api_key = k;
+    if (const char* u = std::getenv("LLAMA_TUI_URL")) g_url = u;
     g_context_size = env_long("LLAMA_TUI_CONTEXT_SIZE", 512 * 1024);
     {
         long t = env_long("LLAMA_TUI_COMPACT_THRESHOLD", 80);
@@ -5470,15 +5474,29 @@ int main(int argc, char** argv) {
         long n = env_long("LLAMA_TUI_COMPACT", 2);
         g_compact_mode = (int)std::max(0L, std::min(3L, n));
     }
-
-    // .env files (user home, then the project directory) before anything
-    // reads the environment; LLAMA_TUI_MCP_DOCKER is the one global docker
-    // setting and required for stdio servers, which run per call via
-    // `docker exec -i <container> ...`.
-    load_dotenv_files();
+    // LLAMA_TUI_MCP_DOCKER is the one global docker setting and required for
+    // stdio servers, which run per call via `docker exec -i <container> ...`.
     if (const char* d = std::getenv("LLAMA_TUI_MCP_DOCKER")) {
         mcp::set_docker_container(d);
     }
+}
+
+int main(int argc, char** argv) {
+    // UTF-8 aware wcwidth() on glibc; musl does not need it but it is harmless
+    std::setlocale(LC_CTYPE, "");
+
+    // SIGPIPE must not kill the app: child processes (docker exec, MCP stdio
+    // servers) may exit before their stdin was fully read; the write loops
+    // then report EPIPE and handle it. Children reset it to SIG_DFL before
+    // execvp (they should die on it like any normal command).
+    signal(SIGPIPE, SIG_IGN);
+
+    // .env files (user home, then the project directory) BEFORE the settings
+    // are read, so LLAMA_TUI_* values in .env apply like real environment
+    // variables (T06 - before, the settings were read first and the .env
+    // files were simply ignored).
+    load_dotenv_files();
+    apply_env_settings();
     load_mcp_config(true);
 
     bool have_url_arg = false;
@@ -5491,7 +5509,8 @@ int main(int argc, char** argv) {
             return 0;
         }
     }
-    if (const char* u = std::getenv("LLAMA_TUI_URL")) g_url = u;
+    // (LLAMA_TUI_URL was applied by apply_env_settings(); a positional URL
+    // argument below overrides it.)
     for (int i = 1; i < argc; i++) {
         if (std::strcmp(argv[i], "-p") == 0) {
             if (i + 1 >= argc) {

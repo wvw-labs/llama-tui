@@ -39,6 +39,7 @@ TUI_SUITES = [
     "suites/tui/tui_log_test.py",
     "suites/tui/tui_mcp_test.py",
     "suites/tui/tui_dotenv_test.py",
+    "suites/tui/tui_dotenv_settings_test.py",
     "suites/tui/tui_sigpipe_test.py",
     "suites/tui/tui_filemode_test.py",
     "suites/tui/tui_badrequest_history_test.py",
@@ -60,6 +61,7 @@ TUI_SUITES = [
     "suites/tui/tui_headless_test.py",
     "suites/tui/tui_compact_test.py",
     "suites/tui/tui_compact_restart_test.py",
+    "suites/tui/tui_compact_restart_guard_test.py",
     "suites/tui/tui_load_test.py",
 ]
 STATS_SUITES = [
