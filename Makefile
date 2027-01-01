@@ -87,6 +87,14 @@ llama-stats-dynamic: $(STATS_SRC) $(LIB_SRC) $(LIB_HDR) $(STATS_HDR)
 
 dynamic: llama-tui-dynamic llama-stats-dynamic
 
+# ThreadSanitizer build (T17): catches data races in the UI/worker/aux
+# threads. Dynamically linked (TSan + static-pie is fragile), -O1 for
+# readable stack traces.
+llama-tui-tsan: $(TUI_SRC) $(TUI_HDR) $(LIB_SRC) $(LIB_HDR)
+	$(CXX) $(CXXFLAGS) -O1 -g -fsanitize=thread $(CURL_INC) $(LDFLAGS) -o $@ $(TUI_SRC) $(LIB_SRC) $(CURL_LIBS)
+
+tsan: llama-tui-tsan
+
 # Fetch the static libraries the HTTP layer links against (once), then scrub
 # the '-Xassembler --noexecstack' recorded in their fat-LTO objects so
 # lto-wrapper stays quiet at link time.

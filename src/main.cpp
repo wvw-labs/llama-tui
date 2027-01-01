@@ -100,6 +100,20 @@ static mcp::Config g_mcp;
 // prefix of another ("a" vs "a_b": "a_b_x" went to "a").
 static std::map<std::string, std::string> g_mcp_route;
 
+// T17: setenv/getenv are not thread-safe. /clear re-reads the .env files
+// (setenv on the UI thread) while a chat turn may still read the environment
+// (getenv on the worker). Serialize both sides.
+static std::mutex g_env_mtx;
+static std::string env_get(const char* name) {
+    std::lock_guard<std::mutex> l(g_env_mtx);
+    const char* v = std::getenv(name);
+    return v ? std::string(v) : std::string();
+}
+static void env_set(const std::string& name, const std::string& value) {
+    std::lock_guard<std::mutex> l(g_env_mtx);
+    setenv(name.c_str(), value.c_str(), 1);
+}
+
 static mcp::Config mcp_config() {
     std::lock_guard<std::mutex> l(g_mcp_mtx);
     return g_mcp;
@@ -703,7 +717,7 @@ static void load_dotenv_files() {
                 if (n == name) { from_dotenv = true; break; }
             }
             if (getenv(name.c_str()) != nullptr && !from_dotenv) continue; // real env wins
-            setenv(name.c_str(), value.c_str(), 1);
+            env_set(name, value); // T17: serialized against the worker's getenv
             if (!from_dotenv) dotenv_names.push_back(name);
             count++;
         }
@@ -1389,6 +1403,9 @@ static void load_mcp_config(bool announce) {
 
 // Tool names the server's /tools provides; the client's own built-ins must
 // not shadow them (they would run via docker exec instead of POST /tools).
+// T17: written by the aux thread (fetch), read by the chat worker (dispatch)
+// - protect with a mutex.
+static std::mutex g_stn_mtx;
 static std::vector<std::string> g_server_tool_names;
 
 static bool server_provides_tool(const std::string& name);
@@ -1723,6 +1740,7 @@ struct ServerInfo {
 // True when the server's /tools listed this tool name: such tools go through
 // POST /tools, not the client-side docker-exec built-ins.
 static bool server_provides_tool(const std::string& name) {
+    std::lock_guard<std::mutex> l(g_stn_mtx);
     for (const auto& n : g_server_tool_names) {
         if (n == name) return true;
     }
@@ -1792,7 +1810,10 @@ static bool fetch_server_info(ServerInfo& si, std::string& err) {
     if (t.ok()) {
         try {
             mj::Value tv = mj::parse(t.body);
-            g_server_tool_names.clear();
+            {
+                std::lock_guard<std::mutex> l(g_stn_mtx); // T17
+                g_server_tool_names.clear();
+            }
             if (tv.is_array()) {
                 for (const auto& e : tv.arr) {
                     const mj::Value* def = e.find("definition");
@@ -1803,6 +1824,7 @@ static bool fetch_server_info(ServerInfo& si, std::string& err) {
                     if (const mj::Value* fn = def->find("function")) {
                         if (const mj::Value* nm = fn->find("name")) {
                             if (nm->is_string() && !nm->str.empty()) {
+                                std::lock_guard<std::mutex> l(g_stn_mtx); // T17
                                 g_server_tool_names.push_back(nm->str);
                             }
                         }
@@ -3019,12 +3041,25 @@ static std::string llm_summarize(const std::vector<mj::Value>& dropped,
         chars += len;
         start = i;
     }
+    // T18: the summary conversation must not start with a tool result (some
+    // servers reject a tool message without a preceding assistant tool_call).
+    if (start < dropped.size()) {
+        const mj::Value* r = dropped[start].find("role");
+        if (r && r->is_string() && r->str == "tool") {
+            mj::Value u = mj::mkObj();
+            u["role"] = mj::mkStr("user");
+            u["content"] = mj::mkStr("(compacted context continues)");
+            marr.push(u);
+        }
+    }
     for (size_t i = start; i < dropped.size(); i++) marr.push(dropped[i]);
     req["messages"] = marr;
     req["stream"] = mj::mkBool(false);
 
+    // T19: a non-streaming LLM request (the summary) can take as long as a
+    // streamed one - the idle deadline is SSE_TIMEOUT, not TOOL_TIMEOUT.
     HttpResult r = http_request(get_url() + "/v1/chat/completions", "POST",
-                                mj::dump(req), auth_headers(), g_tool_timeout,
+                                mj::dump(req), auth_headers(), http_sse_deadline(),
                                 is_aborted, kHttpJsonBodyCap);
     if (!r.ok()) return "";
     try {
@@ -3040,22 +3075,27 @@ static std::string llm_summarize(const std::vector<mj::Value>& dropped,
     return "";
 }
 
-// Compact the history in place: drop old messages with the same budget and
-// cut rules as trim_messages - and, in LLM mode (COMPACT=3), replace the
-// dropped part with a model-generated summary kept as a system message.
-// `focus` (from /compact [focus]) steers the summary; `force` compacts even
-// below the COMPACT_THRESHOLD percent. prompt_n is only used when !force. Returns how
-// many messages were dropped; `summarized` reports whether a summary was
-// added. Blocks on the network in LLM mode - call from the aux thread or
-// the chat worker, never from the UI loop.
-static size_t compact_messages(std::vector<mj::Value>& msgs, int prompt_n,
-                               const std::string& focus, bool force,
-                               bool& summarized) {
+// Plan the compaction of `msgs` (a snapshot): drop old messages with the
+// same budget and cut rules as trim_messages - and, in LLM mode
+// (COMPACT=3), replace the dropped part with a model-generated summary kept
+// as a system message. `focus` (from /compact [focus]) steers the summary;
+// `force` compacts even below the COMPACT_THRESHOLD percent. prompt_n is
+// only used when !force. Returns the new history; `removed`/`summarized`
+// report what happened. Blocks on the network in LLM mode - T18: the
+// callers hold NO lock while this runs, so the UI stays responsive; they
+// apply the result only when the history did not change in the meantime.
+static std::vector<mj::Value> compact_plan(const std::vector<mj::Value>& msgs,
+                                           int prompt_n,
+                                           const std::string& focus, bool force,
+                                           bool& summarized, size_t& removed) {
     summarized = false;
-    if (msgs.size() < 4) return 0; // nothing sensible to trim
+    removed = 0;
+    std::vector<mj::Value> out;
+    if (msgs.size() < 4) return out; // nothing sensible to trim
     std::vector<mj::Value> probe = msgs;
-    size_t removed = trim_messages(probe, prompt_n, force);
-    if (removed == 0) return 0;
+    size_t n_removed = trim_messages(probe, prompt_n, force);
+    if (n_removed == 0) return out;
+    removed = n_removed;
     std::vector<mj::Value> dropped(msgs.begin(),
                                    msgs.end() - (long)probe.size());
     std::string summary;
@@ -3098,10 +3138,34 @@ static void trim_history_if_needed(int prompt_n) {
         if (mode == 2 && compact_restart_session(prompt_n)) return;
         if (mode == 0) return;
     }
-    std::lock_guard<std::mutex> l(g_msg_mtx);
+    // T18: snapshot, plan (the LLM call runs without the lock), apply only
+    // if the history did not change in the meantime.
+    std::vector<mj::Value> snap;
+    {
+        std::lock_guard<std::mutex> l(g_msg_mtx);
+        snap = g_messages;
+    }
     bool summarized = false;
-    size_t removed = compact_messages(g_messages, prompt_n, std::string(),
-                                      false, summarized);
+    size_t removed = 0;
+    std::vector<mj::Value> planned = compact_plan(snap, prompt_n, std::string(),
+                                                  false, summarized, removed);
+    if (removed > 0) {
+        std::lock_guard<std::mutex> l(g_msg_mtx);
+        // T18: adopt only if the history did not change while the summary ran
+        // (size + last message: any concurrent append/clear changes one of them)
+        bool unchanged = g_messages.size() == snap.size();
+        if (unchanged && !snap.empty()) {
+            const mj::Value* a = g_messages.back().find("content");
+            const mj::Value* b = snap.back().find("content");
+            unchanged = (a ? a->as_string() : std::string()) ==
+                        (b ? b->as_string() : std::string());
+        }
+        if (unchanged) {
+            g_messages = std::move(planned);
+        } else {
+            removed = 0; // history changed during the summary: drop the result
+        }
+    }
     if (removed > 0) {
         push_event({"info", std::string(summarized
             ? "Context limit reached - summarized and dropped "
@@ -3336,8 +3400,9 @@ static void run_chat_turn() {
         req["messages"] = marr;
         // Debug: dump every request to LLAMA_TUI_DEBUG_REQUESTS (one JSON
         // object per line) to see exactly what the model is fed.
-        if (const char* dbg = std::getenv("LLAMA_TUI_DEBUG_REQUESTS")) {
-            if (FILE* df = std::fopen(dbg, "a")) {
+        std::string dbg = env_get("LLAMA_TUI_DEBUG_REQUESTS"); // T17
+        if (!dbg.empty()) {
+            if (FILE* df = std::fopen(dbg.c_str(), "a")) {
                 std::string line = mj::dump(req);
                 std::fwrite(line.data(), 1, line.size(), df);
                 std::fputc('\n', df);
@@ -3383,6 +3448,7 @@ static void run_chat_turn() {
         // ignored - the turn counted as successful with an empty answer.
         std::string stream_error;
         bool saw_done = false;
+        bool saw_finish = false; // any delta carrying a finish_reason
 
         bool ok = http_sse(url + "/v1/chat/completions", mj::dump(req), auth_headers(),
                            [&]() { return g_abort.load() || loop_break; },
@@ -3426,6 +3492,9 @@ static void run_chat_turn() {
                                const mj::Value* ch = v.find("choices");
                                if (!ch || !ch->is_array() || ch->arr.empty()) return;
                                const mj::Value& c = ch->arr[0];
+                               if (const mj::Value* fr = c.find("finish_reason")) {
+                                   if (fr->is_string() && !fr->str.empty()) saw_finish = true;
+                               }
                                const mj::Value* d = c.find("delta");
                                if (!d) return;
                                if (const mj::Value* dc = d->find("content")) {
@@ -3479,7 +3548,9 @@ static void run_chat_turn() {
         if (!stream_error.empty()) {
             err = stream_error;
             ok = false;
-        } else if (ok && !saw_done && !g_abort.load() && !loop_break) {
+        } else if (ok && !saw_done && !saw_finish &&
+                   !g_abort.load() && !loop_break) {
+            // T11: no [DONE] AND no finish_reason - the stream was cut.
             err = "Stream ended without [DONE] (truncated)";
             ok = false;
         }
@@ -3823,8 +3894,9 @@ static bool compact_restart_session(int prompt_n) {
         marr.push(um);
         req["messages"] = marr;
         req["stream"] = mj::mkBool(false);
+        // T19: SSE_TIMEOUT, not TOOL_TIMEOUT (see llm_summarize)
         HttpResult r = http_request(get_url() + "/v1/chat/completions", "POST",
-                                    mj::dump(req), auth_headers(), g_tool_timeout,
+                                    mj::dump(req), auth_headers(), http_sse_deadline(),
                                     is_aborted, kHttpJsonBodyCap);
         if (r.ok()) {
             try {
@@ -4432,8 +4504,18 @@ static std::vector<mj::Value> parse_chat_md(const std::string& text) {
                                                      : text.substr(pos, nl - pos);
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.compare(0, 3, "## ") == 0) {
-            flush();
-            cur_role = trim_ws(line.substr(3));
+            // T21: only a known role name starts a new message - "##
+            // Zusammenfassung" inside an answer is content, not a role.
+            std::string role = trim_ws(line.substr(3));
+            if (role == "system" || role == "user" ||
+                role == "assistant" || role == "tool") {
+                flush();
+                cur_role = role;
+            } else if (!cur_role.empty()) {
+                if (has_content) cur_content += "\n";
+                cur_content += line;
+                has_content = true;
+            }
         } else if (!cur_role.empty()) {
             if (line.compare(0, 15, "**tool call:** ") == 0) {
                 std::string rest = trim_ws(line.substr(15));

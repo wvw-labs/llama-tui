@@ -725,11 +725,17 @@ bool wait_msg(SseStream& st, long want_id, Value& out, std::string& err,
                 return true;
             }
         }
-        if (st.thread_done && st.endpoint.empty() && st.msgs.empty()) {
-            err = st.err.empty() ? ("SSE stream ended (HTTP " +
-                                    std::to_string(st.status) + ")")
-                                 : st.err;
-            return false;
+        // T17: thread_done/err/status are published under st.mtx (the stream
+        // thread sets thread_done after http_sse wrote err/status); read them
+        // under the same mutex.
+        {
+            std::lock_guard<std::mutex> l(st.mtx);
+            if (st.thread_done && st.endpoint.empty() && st.msgs.empty()) {
+                err = st.err.empty() ? ("SSE stream ended (HTTP " +
+                                        std::to_string(st.status) + ")")
+                                     : st.err;
+                return false;
+            }
         }
         if (now_ms() > deadline) {
             err = "MCP server timed out after " + std::to_string(timeout_sec) + "s";
