@@ -33,6 +33,10 @@ const char* kProtocolVersion = "2026-07-28";
 // The one global docker setting (LLAMA_TUI_MCP_DOCKER): stdio servers run
 // per call via `docker exec -i <container> ...` inside this container.
 std::string g_docker_container;
+
+// T23: CTRL+C abort hook (registered by main via set_abort_hook).
+static std::function<bool()> g_abort_hook;
+static bool mcp_aborted() { return g_abort_hook && g_abort_hook(); }
 // Tool results (file dumps, command output) can be large; the caller
 // truncates for display, so a generous transport cap is fine.
 const size_t kRpcBodyCap = 32u * 1024 * 1024;
@@ -82,6 +86,8 @@ std::vector<std::string> get_str_array(const Value* o) {
 }
 
 } // namespace
+
+void set_abort_hook(std::function<bool()> fn) { g_abort_hook = std::move(fn); }
 
 Config load_config(const std::string& explicit_path) {
     Config cfg;
@@ -494,6 +500,11 @@ bool read_response(StdioProc& p, long want_id, long timeout_sec,
             err = "MCP server timed out after " + std::to_string(timeout_sec) + "s";
             return false;
         }
+        // T23: CTRL+C ends the call; stdio_session's reap() kills the child.
+        if (mcp_aborted()) {
+            err = "aborted";
+            return false;
+        }
         struct pollfd pf;
         pf.fd = p.out_fd;
         pf.events = POLLIN;
@@ -583,7 +594,7 @@ struct HttpCall {
         h.push_back({"Accept", "application/json, text/event-stream"});
         if (!session_id.empty()) h.push_back({"Mcp-Session-Id", session_id});
         HttpResult r = http_request(url, "POST", body, h, timeout_sec,
-                                    nullptr, kRpcBodyCap);
+                                    mcp_aborted, kRpcBodyCap);
         if (session_id.empty()) session_id = r.header("Mcp-Session-Id");
         if (!r.ok()) {
             err = r.error.empty() ? ("HTTP " + std::to_string(r.status)) : r.error;
@@ -781,7 +792,7 @@ bool sse_session(const Server& s, long timeout_sec,
         phdrs.push_back({"Accept", "application/json, text/event-stream"});
         auto post = [&](const std::string& body, bool want_response) -> bool {
             HttpResult r = http_request(endpoint, "POST", body, phdrs,
-                                        timeout_sec, nullptr, kRpcBodyCap);
+                                        timeout_sec, mcp_aborted, kRpcBodyCap);
             if (!r.ok()) {
                 err = r.error.empty() ? ("HTTP " + std::to_string(r.status))
                                       : r.error;

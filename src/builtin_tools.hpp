@@ -17,6 +17,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <functional>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -102,7 +103,8 @@ struct CapResult {
 // stdin, capture stdout+stderr until EOF (deadline: timeout_sec).
 inline CapResult run_in_container(const std::vector<std::string>& argv,
                                   const std::string& stdin_data,
-                                  long timeout_sec) {
+                                  long timeout_sec,
+                                  const std::function<bool()>& aborted = {}) {
     CapResult r;
     const std::string docker = mcp::docker_container();
     if (docker.empty()) {
@@ -163,6 +165,14 @@ inline CapResult run_in_container(const std::vector<std::string>& argv,
             kill(pid, SIGKILL);
             waitpid(pid, nullptr, 0);
             r.err = "timed out after " + std::to_string(timeout_sec) + "s";
+            return r;
+        }
+        // T23: CTRL+C during a tool call kills the child instead of letting
+        // it run to the timeout.
+        if (aborted && aborted()) {
+            kill(pid, SIGKILL);
+            waitpid(pid, nullptr, 0);
+            r.err = "aborted";
             return r;
         }
         struct pollfd pf;
@@ -317,10 +327,11 @@ inline bool pbool(const mj::Value& p, const char* key) {
 // max_bytes caps the content write_file/edit_file accept (0 = unlimited):
 // oversized content is rejected before anything is spawned.
 inline std::string exec(const std::string& name, const mj::Value& params,
-                        long timeout_sec, size_t max_bytes, std::string& err) {
+                        long timeout_sec, size_t max_bytes, std::string& err,
+                        const std::function<bool()>& aborted = {}) {
     auto sh = [&](const std::string& cmd, const std::string& stdin_data,
                   long t) -> CapResult {
-        return run_in_container({"sh", "-c", cmd}, stdin_data, t);
+        return run_in_container({"sh", "-c", cmd}, stdin_data, t, aborted);
     };
     auto shd = [&](const std::string& cmd) -> CapResult {
         return sh(cmd, "", timeout_sec);

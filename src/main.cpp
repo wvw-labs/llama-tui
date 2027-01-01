@@ -2131,7 +2131,8 @@ static std::string call_tool(const std::string& url, const std::string& tool,
                         for (const auto& a : args) argv.push_back(a);
                         builtin_tools::CapResult cr =
                             builtin_tools::run_in_container(argv, script,
-                                                            g_tool_timeout.load());
+                                                            g_tool_timeout.load(),
+                                                            is_aborted);
                         if (!cr.err.empty()) {
                             result = "Error: " + cr.err;
                         } else {
@@ -2166,7 +2167,8 @@ static std::string call_tool(const std::string& url, const std::string& tool,
         std::string berr;
         long wkb = g_tool_write_kb.load();
         std::string r = builtin_tools::exec(tool, params, g_tool_timeout.load(),
-                                            wkb > 0 ? (size_t)wkb * 1024 : 0, berr);
+                                            wkb > 0 ? (size_t)wkb * 1024 : 0, berr,
+                                            is_aborted);
         result = berr.empty() ? r : ("Error: " + berr);
         local_hit = true;
     }
@@ -5536,6 +5538,8 @@ int main(int argc, char** argv) {
     // then report EPIPE and handle it. Children reset it to SIG_DFL before
     // execvp (they should die on it like any normal command).
     signal(SIGPIPE, SIG_IGN);
+    // T23: CTRL+C also ends running tool calls (MCP stdio/http, built-ins).
+    mcp::set_abort_hook(is_aborted);
 
     // .env files (user home, then the project directory) BEFORE the settings
     // are read, so LLAMA_TUI_* values in .env apply like real environment

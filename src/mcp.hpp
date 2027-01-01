@@ -36,11 +36,17 @@
 
 #include "json.hpp"
 
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace mcp {
+
+// T23: abort hook - main.cpp registers is_aborted() here; the stdio
+// response loop and the http transport check it so CTRL+C ends MCP calls
+// instead of letting them run to the tool timeout.
+void set_abort_hook(std::function<bool()> fn);
 
 struct Server {
     std::string name;
