@@ -17,6 +17,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <fcntl.h>
 #include <functional>
 #include <cstdio>
 #include <cstdlib>
@@ -142,21 +143,20 @@ inline CapResult run_in_container(const std::vector<std::string>& argv,
     ::close(in_pipe[0]);
     ::close(out_pipe[1]);
 
-    // Feed stdin (write_file/edit_file content), then close it. The child
-    // may die before reading (dir guard, bad path): with SIGPIPE ignored in
-    // the parent (main()) the write reports EPIPE - just stop feeding.
+    // T09: feed stdin and drain stdout in the SAME poll loop. The old code
+    // wrote all of stdin before reading a single stdout byte: a child that
+    // emits more than the pipe buffer (~64 KB) before consuming its stdin
+    // (skill_exec with a chatty script) wedged both sides - and the deadline
+    // only started after the write finished, so it wedged permanently.
+    // stdin is non-blocking; EPIPE just stops the feeding.
     std::string in = stdin_data;
     size_t off = 0;
-    while (off < in.size()) {
-        ssize_t n = ::write(in_pipe[1], in.data() + off, in.size() - off);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            break; // EPIPE & co: the child is gone, its exit status tells all
-        }
-        if (n == 0) break;
-        off += (size_t)n;
+    int in_fd = in_pipe[1];
+    bool in_open = true;
+    {
+        int fl = fcntl(in_fd, F_GETFL, 0);
+        if (fl >= 0) fcntl(in_fd, F_SETFL, fl | O_NONBLOCK);
     }
-    ::close(in_pipe[1]);
 
     long long deadline = now_ms() + timeout_sec * 1000;
     for (;;) {
@@ -164,6 +164,7 @@ inline CapResult run_in_container(const std::vector<std::string>& argv,
         if (left <= 0) {
             kill(pid, SIGKILL);
             waitpid(pid, nullptr, 0);
+            if (in_open) ::close(in_fd);
             r.err = "timed out after " + std::to_string(timeout_sec) + "s";
             return r;
         }
@@ -172,25 +173,51 @@ inline CapResult run_in_container(const std::vector<std::string>& argv,
         if (aborted && aborted()) {
             kill(pid, SIGKILL);
             waitpid(pid, nullptr, 0);
+            if (in_open) ::close(in_fd);
             r.err = "aborted";
             return r;
         }
-        struct pollfd pf;
-        pf.fd = out_pipe[0];
-        pf.events = POLLIN;
-        pf.revents = 0;
-        int pr = poll(&pf, 1, (int)std::min<long>(left, 200));
+        struct pollfd pf[2];
+        int nf = 0;
+        pf[nf].fd = out_pipe[0];
+        pf[nf].events = POLLIN;
+        pf[nf].revents = 0;
+        nf++;
+        if (in_open) {
+            pf[nf].fd = in_fd;
+            pf[nf].events = POLLOUT;
+            pf[nf].revents = 0;
+            nf++;
+        }
+        int pr = poll(pf, nf, (int)std::min<long>(left, 200));
         if (pr < 0 && errno != EINTR) {
             r.err = std::string("poll: ") + std::strerror(errno);
             ::close(out_pipe[0]);
+            if (in_open) ::close(in_fd);
             kill(pid, SIGKILL);
             waitpid(pid, nullptr, 0);
             return r;
         }
+        // stdin writable: push more of it (write_file/edit_file content)
+        if (in_open && (pf[1].revents & (POLLOUT | POLLERR | POLLHUP))) {
+            ssize_t n = ::write(in_fd, in.data() + off, in.size() - off);
+            if (n > 0) {
+                off += (size_t)n;
+            } else if (n < 0 && errno == EAGAIN) {
+                // pipe full for now - try again on the next POLLOUT
+            } else {
+                in_open = false; // EPIPE & co: the child is gone
+                ::close(in_fd);
+            }
+            if (in_open && off >= in.size()) {
+                in_open = false;
+                ::close(in_fd);
+            }
+        }
         // POLLHUP/POLLERR included: once the child exited and the buffer is
         // drained, poll reports the hangup without POLLIN - the read then
         // returns 0 (EOF) and ends the capture.
-        if (pr > 0 && (pf.revents & (POLLIN | POLLHUP | POLLERR))) {
+        if (pr > 0 && (pf[0].revents & (POLLIN | POLLHUP | POLLERR))) {
             char buf[8192];
             ssize_t n = ::read(out_pipe[0], buf, sizeof buf);
             if (n > 0) {
@@ -210,6 +237,7 @@ inline CapResult run_in_container(const std::vector<std::string>& argv,
             }
         }
     }
+    if (in_open) ::close(in_fd);
     ::close(out_pipe[0]);
     int status = 0;
     waitpid(pid, &status, 0);
