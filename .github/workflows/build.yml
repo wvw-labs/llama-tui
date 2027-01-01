@@ -19,7 +19,7 @@ jobs:
     steps:
       # fetch-depth 0 so all tags are present: the Makefile derives VERSION
       # from `git describe --tags --always --dirty` at build time.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
@@ -46,7 +46,7 @@ jobs:
 
       - name: Upload artifact
         if: startsWith(github.ref, 'refs/tags/')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: llama-tui-linux-x86_64
           path: |

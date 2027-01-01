@@ -244,7 +244,10 @@ static std::atomic<unsigned long long> g_clear_epoch{0};
 static std::atomic<bool> g_busy{false};     // a chat turn is running
 static std::atomic<bool> g_aux_busy{false}; // a background command is running
 static std::atomic<bool> g_abort{false};
-static volatile sig_atomic_t g_running = 1; // set by the signal handler
+// Atomic, not volatile sig_atomic_t: the perf thread reads it while the main
+// thread and the signal handler write it; volatile gives no ordering TSan
+// accepts (data race on /quit vs perf_loop).
+static std::atomic<bool> g_running{1};
 static volatile sig_atomic_t g_resized = 0;
 static std::thread g_worker;
 static std::thread g_aux;
