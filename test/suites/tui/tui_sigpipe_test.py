@@ -52,10 +52,12 @@ def main() -> int:
                 tui.send("a\n" * 25000)   # 100000 bytes
                 tui.pump(0.5)
                 tui.send("\n")
-                tui.pump(2.5)
+                # Wait for the tool result instead of a fixed pump: under
+                # parallel suite load the fixed schedule missed the window.
+                tui.wait_for("write failed (exit 1)", timeout=15)
                 # the app must still be alive and usable
                 tui.send_line("/props")
-                tui.pump(1.5)
+                tui.wait_for("mock-model", timeout=10)
 
             text = tui.text
             checks.expect_in("tool error shown", "write failed (exit 1)", text)
