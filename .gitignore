@@ -3,6 +3,7 @@
 /llama-tui-dynamic
 /llama-stats
 /llama-stats-dynamic
+/llama-tui-tsan
 *.o
 __pycache__/
 
