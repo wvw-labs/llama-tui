@@ -5385,6 +5385,30 @@ static std::string read_stdin_all() {
     return s;
 }
 
+// T12: sanitize one streamed delta for a tty, holding back an incomplete
+// trailing UTF-8 sequence so multi-byte characters are not split across
+// chunks (the sanitizer would turn them into U+FFFD).
+static std::string sanitize_delta(std::string& pending, const std::string& chunk) {
+    pending += chunk;
+    size_t n = pending.size();
+    // scan forward: cut = end of the last COMPLETE character; an incomplete
+    // trailing sequence stays in pending for the next chunk
+    size_t cut = n;
+    for (size_t i = 0; i < n;) {
+        uint32_t cp;
+        size_t len;
+        if (mj::utf8_decode(pending, i, cp, len)) {
+            if (i + len > n) { cut = i; break; } // incomplete tail
+            i += len;
+        } else {
+            i++; // invalid byte: let the sanitizer deal with it
+        }
+    }
+    std::string out = sanitize_text(pending.substr(0, cut));
+    pending.erase(0, cut);
+    return out;
+}
+
 // Ctrl+C in headless mode: cancel the turn (the worker notices g_abort).
 static void on_headless_signal(int) {
     g_running = 0;
@@ -5459,26 +5483,44 @@ static int run_headless(const std::string& prompt, const std::string& load_path)
         fprintf(stderr, "llama-tui: could not start worker thread\n");
         return 1;
     }
+    // T12: a hostile or buggy server must not drive the terminal through the
+    // headless output. stderr is always sanitized; stdout is sanitized on a
+    // tty and left raw on a pipe (the bytes are for the next program, not
+    // for this terminal).
+    const bool out_tty = isatty(STDOUT_FILENO);
+    std::string pending; // UTF-8 carry across delta chunks
     for (;;) {
         Event e;
         while (pop_event(e)) {
             if (e.kind == "delta") {
-                fwrite(e.text.data(), 1, e.text.size(), stdout);
-                fflush(stdout);
+                if (out_tty) {
+                    std::string s = sanitize_delta(pending, e.text);
+                    if (!s.empty()) {
+                        fwrite(s.data(), 1, s.size(), stdout);
+                        fflush(stdout);
+                    }
+                } else {
+                    fwrite(e.text.data(), 1, e.text.size(), stdout);
+                    fflush(stdout);
+                }
             } else if (e.kind == "reasoning") {
-                fprintf(stderr, "%s", e.text.c_str());
+                std::string s = sanitize_text(e.text);
+                fprintf(stderr, "%s", s.c_str());
                 fflush(stderr);
             } else if (e.kind == "tool") {
-                fprintf(stderr, "tool: %s\n", e.text.c_str());
+                std::string s = sanitize_text(e.text);
+                fprintf(stderr, "tool: %s\n", s.c_str());
             } else if (e.kind == "toolres") {
-                std::string t = e.text;
+                std::string t = sanitize_text(e.text);
                 if (t.size() > 300) t = utf8_truncate(t, 300) + " ...";
                 fprintf(stderr, "  <- %s\n", t.c_str());
             } else if (e.kind == "error") {
                 g_headless_failed = true;
-                fprintf(stderr, "error: %s\n", e.text.c_str());
+                std::string s = sanitize_text(e.text);
+                fprintf(stderr, "error: %s\n", s.c_str());
             } else if (e.kind == "status" || e.kind == "info" || e.kind == "warn") {
-                fprintf(stderr, "%s\n", e.text.c_str());
+                std::string s = sanitize_text(e.text);
+                fprintf(stderr, "%s\n", s.c_str());
             }
             // "perf" and "done": ignored
         }
@@ -5486,6 +5528,12 @@ static int run_headless(const std::string& prompt, const std::string& load_path)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     g_worker.join();
+    if (out_tty && !pending.empty()) {
+        // flush the carried-over tail of the last delta
+        std::string s = sanitize_text(pending);
+        pending.clear();
+        fwrite(s.data(), 1, s.size(), stdout);
+    }
     fputc('\n', stdout);
     fflush(stdout);
     L_INFO("session end: uptime=%llds turns=%d headless=%d failed=%d",
