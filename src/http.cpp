@@ -46,6 +46,53 @@ std::string http_ca_bundle() {
 }
 bool http_insecure() { return g_insecure; }
 
+std::string mask_url(const std::string& url) {
+    std::string out = url;
+    // userinfo: scheme://user:pass@host -> scheme://user:***@host
+    size_t sep = out.find("://");
+    if (sep != std::string::npos) {
+        size_t q = out.find_first_of("?#", sep + 3);
+        size_t at = out.find('@', sep + 3);
+        if (at != std::string::npos && (q == std::string::npos || at < q)) {
+            size_t colon = out.find(':', sep + 3);
+            std::string user = (colon != std::string::npos && colon < at)
+                                   ? out.substr(sep + 3, colon - sep - 3)
+                                   : std::string();
+            out = out.substr(0, sep + 3) + user + ":***" + out.substr(at);
+        }
+    }
+    // query parameters with secret-like names
+    size_t q = out.find('?');
+    if (q != std::string::npos) {
+        std::string rest = out.substr(q + 1);
+        std::string frag;
+        size_t h = rest.find('#');
+        if (h != std::string::npos) { frag = rest.substr(h); rest = rest.substr(0, h); }
+        std::string masked;
+        size_t pos = 0;
+        while (pos <= rest.size()) {
+            size_t amp = rest.find('&', pos);
+            std::string part = rest.substr(pos, amp == std::string::npos
+                                                   ? std::string::npos : amp - pos);
+            size_t eq = part.find('=');
+            std::string name = eq == std::string::npos ? part : part.substr(0, eq);
+            std::string lower;
+            for (char c : name) lower += (char)std::tolower((unsigned char)c);
+            bool secret = lower.find("token") != std::string::npos ||
+                          lower.find("key") != std::string::npos ||
+                          lower.find("secret") != std::string::npos ||
+                          lower.find("pass") != std::string::npos ||
+                          lower.find("auth") != std::string::npos;
+            if (!masked.empty()) masked += '&';
+            masked += secret && eq != std::string::npos ? name + "=***" : part;
+            if (amp == std::string::npos) break;
+            pos = amp + 1;
+        }
+        out = out.substr(0, q + 1) + masked + frag;
+    }
+    return out;
+}
+
 namespace {
 
     constexpr size_t kMaxBodyBytes    = 256u * 1024 * 1024;
@@ -106,7 +153,11 @@ namespace {
         else return false;
         size_t end = rest.find_first_of("/?#");
         std::string hostport = rest.substr(0, end);
-        if (hostport.empty() || hostport.find('@') != std::string::npos) return false;
+        // userinfo (http://user:pass@host) is allowed; libcurl sends it as a
+        // Basic auth header. Logging masks it (mask_url).
+        size_t at = hostport.rfind('@');
+        if (at != std::string::npos) hostport = hostport.substr(at + 1);
+        if (hostport.empty()) return false;
         std::string host, port = "80";
         if (hostport[0] == '[') { // IPv6 literal: [::1]:8080
             size_t rb = hostport.find(']');
@@ -349,7 +400,7 @@ HttpResult http_request(const std::string& url, const std::string& method,
     long status = 0;
     curl_easy_getinfo(raw, CURLINFO_RESPONSE_CODE, &status);
     res.status = status;
-    L_DEBUG("http %s %s -> %ld (%lld ms, %zu B)", method.c_str(), url.c_str(),
+    L_DEBUG("http %s %s -> %ld (%lld ms, %zu B)", method.c_str(), mask_url(url).c_str(),
             status, std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::system_clock::now().time_since_epoch()).count() - t0,
             res.body.size());

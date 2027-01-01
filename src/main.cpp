@@ -397,6 +397,17 @@ static bool sets_api_key(const std::string& text) {
     return name == "API_KEY";
 }
 
+// Same predicate as sets_api_key, but returns the command with the value
+// replaced: "/set API_KEY=sk-..." -> "/set API_KEY=****". Used for the log
+// so the key never lands in the (0600, but world-readable on shared hosts)
+// log file in plaintext.
+static std::string mask_api_key_cmd(const std::string& cmd) {
+    if (!sets_api_key(cmd)) return cmd;
+    size_t eq = cmd.find('=', 5);
+    if (eq == std::string::npos) return cmd;
+    return cmd.substr(0, eq + 1) + "****";
+}
+
 // Display width in terminal cells (emoji/CJK = 2, combining marks = 0) comes
 // from sanitize.hpp, shared with llama-stats so both count cells identically.
 // Important: the terminal counts cells, not codepoints - otherwise a line
@@ -4365,7 +4376,7 @@ static void run_aux_command(std::function<void()> job) {
 }
 
 static void run_command(const std::string& cmd) {
-    L_INFO("command: %s", cmd.c_str());
+    L_INFO("command: %s", mask_api_key_cmd(cmd).c_str());
     if (cmd == "/help" || cmd == "/h") {
         add_line("Inside App:", 33, true);
         for (const auto& e : kHelpCommands) add_line(help_row(e), 36);
@@ -5503,7 +5514,7 @@ int main(int argc, char** argv) {
         g_session_start_ms = now_ms();
         char cwd[4096];
         L_INFO("startup: url=%s cwd=%s verbosity=%d level=%s",
-               g_url.c_str(), getcwd(cwd, sizeof(cwd)) ? cwd : "?",
+               mask_url(g_url).c_str(), getcwd(cwd, sizeof(cwd)) ? cwd : "?",
                verbosity, log_::level_name(lvl));
     }
     // remove trailing slash

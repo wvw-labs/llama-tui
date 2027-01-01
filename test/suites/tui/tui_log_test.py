@@ -6,6 +6,7 @@ content of the log: startup, turn start/end, tool calls.
 import os
 import sys
 import tempfile
+from urllib.parse import urlparse
 
 sys.path.insert(0, os.path.abspath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..")))
@@ -104,6 +105,36 @@ def main() -> int:
                     tui.pump(4.0)
             body7 = open(log7).read() if os.path.exists(log7) else ""
             checks.expect_in("tool timeout logged", "tool timeout:", body7)
+
+            # ---- T02: API key never in plaintext, log file 0600, URL secrets masked
+            log8 = os.path.join(tmp, "ll8.log")
+            env8 = {"LLAMA_TUI_LOG": log8, "LLAMA_TUI_URL": url}
+            with TuiApp("llama-tui-dynamic", args=["-vvv"], cols=100, rows=30,
+                        env=env8, cwd=tmp) as tui:
+                tui.pump(2.0)
+                tui.send_line("/set API_KEY=sk-SECRET123")
+                tui.pump(0.5)
+                tui.send_line("/props")
+                tui.pump(1.0)
+            body8 = open(log8).read() if os.path.exists(log8) else ""
+            checks.expect_in("masked set command logged", "/set API_KEY=****", body8)
+            checks.check("api key not in log (-vvv)", "sk-SECRET123" not in body8)
+            checks.check("log file mode 0600",
+                         (os.stat(log8).st_mode & 0o777) == 0o600)
+
+            # URL userinfo + query token masked in logged URLs
+            log9 = os.path.join(tmp, "ll9.log")
+            parsed = urlparse(url)
+            uurl = "%s://%s:SECRETU@%s:%d%s?token=SECRETQ" % (
+                parsed.scheme, "user", parsed.hostname, parsed.port, parsed.path)
+            env9 = {"LLAMA_TUI_LOG": log9, "LLAMA_TUI_URL": uurl}
+            with TuiApp("llama-tui-dynamic", args=["-p", "hi"], cols=100,
+                        rows=30, env=env9, cwd=tmp) as tui:
+                tui.pump(4.0)
+            body9 = open(log9).read() if os.path.exists(log9) else ""
+            checks.expect_in("url userinfo masked", "user:***@", body9)
+            checks.check("url password not in log", "SECRETU" not in body9)
+            checks.check("url query token not in log", "SECRETQ" not in body9)
 
             # ---- off: no file at the default path
             env4 = {"LLAMA_TUI_LOG": "off", "LLAMA_TUI_URL": url,

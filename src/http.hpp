@@ -51,6 +51,11 @@ using HttpAbortFn = std::function<bool()>;
 // of MB (which the JSON parser would then amplify by >100x).
 inline constexpr size_t kHttpJsonBodyCap = 4u * 1024 * 1024; // 4 MB
 
+// URL with credentials masked for logging: userinfo password -> ***
+// ("http://user:pw@host" -> "http://user:***@host") and query parameters
+// whose name looks secret-like (token/key/secret/pass/auth/apikey) -> ***.
+std::string mask_url(const std::string& url);
+
 // Overrides for the internal timeouts (from the environment at startup, and
 // changeable at runtime via the /set command). Values <= 0 are ignored.
 // Defaults: connect 30 s, SSE stream deadline 1800 s (30 min).

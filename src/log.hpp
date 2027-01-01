@@ -81,16 +81,16 @@ inline bool init(const std::string& dest, Level lvl) {
                                        : std::string(std::getenv("HOME") ? std::getenv("HOME") : ".");
         path = base + "/llama-tui/llama-tui.log";
     }
-    // mkdir -p the parent directory
+    // mkdir -p the parent directory (0700: the log may hold sensitive lines)
     {
         std::string dir = path.substr(0, path.find_last_of('/'));
         for (size_t i = 0; i < dir.size(); i++) {
             if (dir[i] == '/') {
                 std::string sub = dir.substr(0, i + 1);
-                mkdir(sub.c_str(), 0755);
+                mkdir(sub.c_str(), 0700);
             }
         }
-        if (!dir.empty()) mkdir(dir.c_str(), 0755);
+        if (!dir.empty()) mkdir(dir.c_str(), 0700);
     }
     s.file = fopen(path.c_str(), "a");
     if (!s.file) {
@@ -98,6 +98,7 @@ inline bool init(const std::string& dest, Level lvl) {
                 path.c_str());
         return false;
     }
+    chmod(path.c_str(), 0600); // fopen honours umask; force owner-only
     s.path = path;
     return true;
 }
@@ -153,6 +154,7 @@ inline void emit(Level lvl, const char* fmt, Args... args) {
             std::string old = s.path + ".1";
             std::rename(s.path.c_str(), old.c_str());
             s.file = std::fopen(s.path.c_str(), "a");
+            if (s.file) chmod(s.path.c_str(), 0600); // rotation must not widen
         }
     }
 }
