@@ -481,6 +481,12 @@ it elsewhere with `LLAMA_LIVE_URL`:
 LLAMA_LIVE_URL=http://myhost:8080 make test
 ```
 
+### Thread Sanitizer
+
+`make tsan` builds `llama-tui-tsan` (TSan, dynamically linked). The suite
+`suites/tui/tui_tsan_test.py` runs a short session through it and fails on
+any data race report.
+
 ### Suites
 
 | Suite | Covers |
@@ -524,6 +530,20 @@ LLAMA_LIVE_URL=http://myhost:8080 make test
 | `suites/tui/tui_compact_test.py`    | `/compact` and `COMPACT`: simple vs LLM auto-compaction, focus forwarding, summary kept as system message, `CONTEXT_SIZE` fallback when `/props` reports no `n_ctx` |
 | `suites/tui/tui_compact_restart_test.py` | session restart at the context threshold (`COMPACT=2`): state documented via built-in write_file, continuation prompt starts the fresh session, `COMPACT=1` falls back to trimming |
 | `suites/tui/tui_load_test.py`       | session resume: `/save` JSON state file, `--load` at startup, `/load` for `.json` and `.md` |
+| `suites/tui/tui_toolrounds_compact_test.py` | compaction inside a long tool turn: the turn's tool results stay together, the cut lands on a turn boundary |
+| `suites/tui/tui_skill_deadlock_test.py` | `docker exec` skill: a big stdin payload no longer deadlocks against the unread stdout pipe |
+| `suites/tui/tui_sse_timeout_test.py` | SSE transport errors report a real HTTP status, not `HTTP 0` |
+| `suites/tui/tui_stream_error_test.py` | a `data: {"error":…}` mid-stream fails the round with its message; a stream without `[DONE]`/`finish_reason` is reported truncated |
+| `suites/tui/tui_headless_escape_test.py` | headless output: a tty gets sanitized (no ESC/BEL from hostile servers), a pipe keeps the raw bytes, UTF-8 survives chunk boundaries, stderr is always sanitized |
+| `suites/tui/tui_mcp_reload_tools_test.py` | `/mcp reload` rebuilds the tool list the model sees (new server's tools in the next request, removed ones gone) |
+| `suites/tui/tui_mcp_route_test.py`   | MCP routing by the exact `<server>_<tool>` map (servers `a`/`a_b` no longer collide); a server whose prefixed tool name hits a built-in is rejected |
+| `suites/tui/tui_sse_origin_test.py`  | an SSE endpoint event pointing at a foreign origin is refused (the auth headers stay home) |
+| `suites/tui/tui_tsan_test.py`        | a ThreadSanitizer session (`make tsan`) comes up without a data race |
+| `suites/tui/tui_compact_ui_test.py`  | the UI stays responsive while COMPACT=3 summarizes (no lock held during the LLM call) |
+| `suites/tui/tui_slowllm_compact_test.py` | the non-streaming summary runs with SSE_TIMEOUT, not TOOL_TIMEOUT |
+| `suites/tui/tui_cabundle_runtime_test.py` | `/set CA_BUNDLE` applies at runtime (the override is read per request) |
+| `suites/tui/tui_md_heading_test.py`  | the markdown re-import keeps `## …` content headings as content (only `## system/user/assistant/tool` separate messages) |
+| `suites/tui/tui_grep_include_test.py` | `grep_search`: extended regex with an `include` filter, and a file as `path` |
 | `suites/tui/live_server_test.py`    | connection, `/props` and a chat turn against a **real** server (skipped if unreachable) |
 | `suites/tui/stress_pty_test.py`     | measures the render rate while streaming (informational) |
 | `suites/stats/smoke_test.py`        | llama-stats CLI modes (`--plain`/`--json`/`--watch`), exit codes, edge cases |
