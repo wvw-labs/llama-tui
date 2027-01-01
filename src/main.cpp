@@ -633,6 +633,10 @@ static mj::Value make_system(const std::string& text) {
 // (# comments, optional quotes). Loaded from ~/.config/llama-tui/.env and
 // then ./.env - the project file complements/overrides the home one; real
 // environment variables are never touched. Re-applied on /clear.
+// Only names with the LLAMA_TUI_ prefix are taken from .env: a cloned repo
+// shipping ./.env must not be able to inject LD_PRELOAD (or any other
+// process-wide variable) into every child process (docker, sh, convert).
+// Anything else has to go through the real environment or /set.
 static void load_dotenv_files() {
     // Names a previous .env load set (so a later file may override them,
     // while real environment variables stay untouched).
@@ -661,6 +665,7 @@ static void load_dotenv_files() {
             size_t ne = name.find_last_not_of(" \t");
             if (ne != std::string::npos) name = name.substr(0, ne + 1);
             if (name.empty()) continue;
+            if (name.compare(0, 10, "LLAMA_TUI_") != 0) continue; // prefix only
             std::string value = s.substr(eq + 1);
             size_t vb = value.find_first_not_of(" \t");
             value = (vb == std::string::npos) ? std::string() : value.substr(vb);
