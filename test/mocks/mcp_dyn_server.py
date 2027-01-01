@@ -78,9 +78,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._send({"jsonrpc": "2.0", "id": rid,
                                "result": {"tools": TOOLS}})
         if method == "tools/call":
+            # echo the tool name the server actually received (T15 routing test)
+            name = (msg.get("params", {}).get("arguments", {}) or {}).get("_n", "")
+            name = msg.get("params", {}).get("name", "?")
             return self._send({"jsonrpc": "2.0", "id": rid,
                                "result": {"content": [{"type": "text",
-                                                       "text": "ok"}]}})
+                                                       "text": "tool:" + name}]}})
         if "id" not in msg:
             return self._send(None, 202)
         return self._send({"jsonrpc": "2.0", "id": rid,

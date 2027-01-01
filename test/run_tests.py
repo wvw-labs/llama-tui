@@ -58,6 +58,7 @@ TUI_SUITES = [
     "suites/tui/tui_stream_error_test.py",
     "suites/tui/tui_headless_escape_test.py",
     "suites/tui/tui_mcp_reload_tools_test.py",
+    "suites/tui/tui_mcp_route_test.py",
     "suites/tui/tui_set_test.py",
     "suites/tui/tui_tls_test.py",
     "suites/tui/tui_queue_test.py",

@@ -95,6 +95,10 @@ static std::vector<mj::Value> g_base_tools;
 // so every access goes through g_mcp_mtx (the config is small - copy it).
 static std::mutex g_mcp_mtx;
 static mcp::Config g_mcp;
+// T15: exact "<server>_<tool>" -> server-name map, filled when the tool list
+// is built. Routing by name prefix alone misroutes when one server name is a
+// prefix of another ("a" vs "a_b": "a_b_x" went to "a").
+static std::map<std::string, std::string> g_mcp_route;
 
 static mcp::Config mcp_config() {
     std::lock_guard<std::mutex> l(g_mcp_mtx);
@@ -1352,6 +1356,7 @@ static void load_mcp_config(bool announce) {
     {
         std::lock_guard<std::mutex> l(g_mcp_mtx);
         g_mcp = cfg;
+        g_mcp_route.clear(); // T15: rebuilt with the tool list below
     }
     // T14: rebuild the tool list the model sees. Before, g_tools kept the
     // MCP tools of the old config until /connect: removed servers stayed
@@ -1392,40 +1397,56 @@ static bool server_provides_tool(const std::string& name);
 // definitions (named "<server>_<tool>", like llama.cpp's MCP tools).
 static void append_mcp_tools(std::vector<mj::Value>& defs) {
     mcp::Config cfg = mcp_config();
-    if (cfg.servers.empty()) return;
-    std::vector<std::string> errors;
-    auto ts = mcp::all_tool_definitions(cfg, g_tool_timeout.load(), errors);
-    for (const auto& e : errors) {
-        L_WARN("MCP: %s", e.c_str());
-        push_line("MCP: " + e, 33);
-    }
-    // Collision check: a prefixed MCP tool name that matches a client
-    // built-in or a server /tools entry would be shadowed in dispatch.
-    for (auto& d : ts) {
-        const mj::Value* fn = d.find("function");
-        std::string pname =
-            (fn && fn->find("name")) ? fn->find("name")->as_string() : "";
-        if (pname.empty()) continue;
-        bool collides = false;
-        for (const char* n : builtin_tools::names()) {
-            if (pname == n) { collides = true; break; }
+    std::map<std::string, std::string> route;
+    if (!cfg.servers.empty()) {
+        std::vector<std::string> errors;
+        auto ts = mcp::all_tool_definitions(cfg, g_tool_timeout.load(), errors, &route);
+        for (const auto& e : errors) {
+            L_WARN("MCP: %s", e.c_str());
+            push_line("MCP: " + e, 33);
         }
-        if (!collides && server_provides_tool(pname)) collides = true;
-        if (collides)
-            push_line("MCP: tool '" + pname +
-                          "' collides with '<server>_<tool>' name "
-                          "(MCP wins in dispatch)", 33);
+        // Collision check (T15): a prefixed MCP tool name that matches a
+        // client built-in or a server /tools entry is rejected - the built-in
+        // would win the dispatch anyway, so keeping it would only confuse.
+        for (auto& d : ts) {
+            const mj::Value* fn = d.find("function");
+            std::string pname =
+                (fn && fn->find("name")) ? fn->find("name")->as_string() : "";
+            if (pname.empty()) continue;
+            bool collides = false;
+            for (const char* n : builtin_tools::names()) {
+                if (pname == n) { collides = true; break; }
+            }
+            if (!collides && server_provides_tool(pname)) collides = true;
+            if (collides) {
+                push_line("MCP: tool '" + pname +
+                              "' collides with a built-in/server tool - rejected",
+                          33);
+                route.erase(pname);
+                continue;
+            }
+            defs.push_back(d);
+        }
     }
-    for (auto& d : ts) defs.push_back(d);
+    {
+        std::lock_guard<std::mutex> l(g_mcp_mtx);
+        g_mcp_route = std::move(route);
+    }
 }
 
-// The configured MCP server a tool call belongs to ("<server>_<tool>" naming),
-// or false for built-in / llama.cpp-server tools.
+// The configured MCP server a tool call belongs to (exact map from the tool
+// list build, T15), or false for built-in / llama.cpp-server tools.
 static bool mcp_server_for_tool(const std::string& tool, mcp::Server& out) {
+    std::string srv_name;
+    {
+        std::lock_guard<std::mutex> l(g_mcp_mtx);
+        auto it = g_mcp_route.find(tool);
+        if (it == g_mcp_route.end()) return false;
+        srv_name = it->second;
+    }
     mcp::Config cfg = mcp_config();
     for (const auto& s : cfg.servers) {
-        if (tool.size() > s.name.size() + 1 &&
-            tool.compare(0, s.name.size() + 1, s.name + "_") == 0) {
+        if (s.name == srv_name) {
             out = s;
             return true;
         }

@@ -950,7 +950,8 @@ mj::Value rpc_method(const Server& s, const std::string& method,
 }
 
 std::vector<mj::Value> all_tool_definitions(const Config& cfg, long timeout_sec,
-                                            std::vector<std::string>& errors) {
+                                            std::vector<std::string>& errors,
+                                            std::map<std::string, std::string>* route) {
     std::vector<mj::Value> defs;
     for (const auto& s : cfg.servers) {
         std::string err;
@@ -969,6 +970,7 @@ std::vector<mj::Value> all_tool_definitions(const Config& cfg, long timeout_sec,
             Value def = Value::mkObj();
             def["type"] = Value::mkStr("function");
             def["function"] = fn;
+            if (route) (*route)[s.name + "_" + name] = s.name; // T15: exact routing
             defs.push_back(def);
         }
     }

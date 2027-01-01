@@ -37,6 +37,7 @@
 #include "json.hpp"
 
 #include <functional>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -123,7 +124,11 @@ std::string call_tool(const Server& s, const std::string& tool,
 // OpenAI tool definitions for every tool of every server, named
 // "<server>_<tool>" (the llama.cpp MCP naming). Per-server failures are
 // appended to errors as "<server>: <reason>".
+// route (optional) receives the exact "<server>_<tool>" -> server-name map,
+// so dispatch does not have to guess the server from the name prefix (T15:
+// servers "a" and "a_b" would otherwise collide).
 std::vector<mj::Value> all_tool_definitions(const Config& cfg, long timeout_sec,
-                                            std::vector<std::string>& errors);
+                                            std::vector<std::string>& errors,
+                                            std::map<std::string, std::string>* route = nullptr);
 
 } // namespace mcp
