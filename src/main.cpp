@@ -1942,6 +1942,49 @@ static bool is_skills_read_tool(const std::string& tool) {
 // chars for display/history anyway, so a generous transport cap is fine.
 static const size_t kToolResultCap = 32u * 1024 * 1024;
 
+// T25: read_image runs on the HOST (the only client-answered tool), so the
+// model must not be able to point it at arbitrary files (/etc/shadow, ~/.ssh).
+// Resolve the path against the CWD and require it to stay inside: existing
+// paths go through realpath() (catches symlink escapes), not-yet-existing
+// ones are normalized logically.
+static bool resolve_within_cwd(const std::string& path, std::string* out) {
+    char cwd[4096];
+    if (!getcwd(cwd, sizeof(cwd))) return false;
+    std::string full = path;
+    if (full.empty() || full[0] != '/') full = std::string(cwd) + "/" + full;
+    char real[4096];
+    std::string resolved;
+    if (realpath(full.c_str(), real)) {
+        resolved = real;
+    } else {
+        // not existing: collapse . and .. logically
+        std::vector<std::string> parts;
+        size_t i = 0;
+        while (i < full.size()) {
+            size_t j = full.find('/', i);
+            if (j == std::string::npos) j = full.size();
+            std::string seg = full.substr(i, j - i);
+            if (seg == "." || seg.empty()) {
+                // skip
+            } else if (seg == "..") {
+                if (!parts.empty()) parts.pop_back();
+            } else {
+                parts.push_back(seg);
+            }
+            i = j + 1;
+        }
+        resolved = "/";
+        for (const auto& p : parts) resolved += p + "/";
+        if (resolved.size() > 1 && resolved.back() == '/') resolved.pop_back();
+    }
+    size_t cwlen = std::strlen(cwd);
+    if (resolved.compare(0, cwlen, cwd) != 0) return false;
+    if (resolved.size() == cwlen) return true;   // the CWD itself
+    if (resolved[cwlen] != '/') return false;
+    *out = resolved;
+    return true;
+}
+
 // Execute a tool and return its result text. `url` is captured by the caller:
 // the chat worker fixes it at turn start so a /connect mid-turn does not split
 // stream and tool calls across servers. Skills are handled client-side
@@ -1964,11 +2007,14 @@ static std::string call_tool(const std::string& url, const std::string& tool,
             const mj::Value* v = params.find(key);
             if (v && v->is_string() && !v->str.empty()) { path = v->str; break; }
         }
+        std::string resolved_path;
         if (path.empty()) {
             result = "Error: read_image needs a \"path\" parameter.";
+        } else if (!resolve_within_cwd(path, &resolved_path)) {
+            result = "Error: read_image path is outside the working directory: " + path;
         } else {
             std::string mime, data, err;
-            if (!img_load(path, mime, data, err)) {
+            if (!img_load(resolved_path, mime, data, err)) {
                 result = "Error: " + err + ": " + path;
             } else {
                 std::string data_url = "data:" + mime + ";base64," + base64_encode(data);
