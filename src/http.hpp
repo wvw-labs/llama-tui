@@ -101,8 +101,11 @@ HttpResult http_request(const std::string& url, const std::string& method,
 // response. Returns false on error/abort (err set; status is set if headers
 // were received) - including a connection that drops before the end of a
 // chunked stream, or a response that contained no SSE data at all.
+// saw_done (optional) receives whether the stream ended with "[DONE]" -
+// the parser consumes that marker itself, so on_event never sees it.
 bool http_sse(const std::string& url, const std::string& body,
               const HttpHeaderList& extra_headers,
               const HttpAbortFn& aborted,
               const std::function<void(const std::string&)>& on_event,
-              std::string& err, long& status, const std::string& method = "POST");
+              std::string& err, long& status, const std::string& method = "POST",
+              bool* saw_done = nullptr);

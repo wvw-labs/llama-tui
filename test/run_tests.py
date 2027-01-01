@@ -55,6 +55,7 @@ TUI_SUITES = [
     "suites/tui/tui_idle_silence_test.py",
     "suites/tui/tui_stream_timeout_test.py",
     "suites/tui/tui_sse_timeout_test.py",
+    "suites/tui/tui_stream_error_test.py",
     "suites/tui/tui_set_test.py",
     "suites/tui/tui_tls_test.py",
     "suites/tui/tui_queue_test.py",

@@ -430,7 +430,8 @@ bool http_sse(const std::string& url, const std::string& body,
               const HttpHeaderList& extra_headers,
               const HttpAbortFn& aborted,
               const std::function<void(const std::string&)>& on_event,
-              std::string& err, long& status, const std::string& method) {
+              std::string& err, long& status, const std::string& method,
+              bool* saw_done) {
     curl_init_once();
     status = 0;
     err.clear();
@@ -523,6 +524,7 @@ bool http_sse(const std::string& url, const std::string& body,
     // process the unterminated tail (servers that close without [DONE])
     parse_sse_lines(ctx, true);
 
+    if (saw_done) *saw_done = ctx.done;
     if (ctx.done || ctx.got_data) return true;
     err = "Empty response (no SSE data)";
     return false;

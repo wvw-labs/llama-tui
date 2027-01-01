@@ -3336,15 +3336,32 @@ static void run_chat_turn() {
         // Set when the loop guard trips: ends the stream like an abort, but
         // is handled as a nudge round below instead of a failed request.
         bool loop_break = false;
+        // T11: an error object mid-stream (data: {"error": ...}) used to be
+        // ignored - the turn counted as successful with an empty answer.
+        std::string stream_error;
+        bool saw_done = false;
 
         bool ok = http_sse(url + "/v1/chat/completions", mj::dump(req), auth_headers(),
                            [&]() { return g_abort.load() || loop_break; },
                            [&](const std::string& payload) {
-                               if (payload == "[DONE]") return;
+                               if (payload == "[DONE]") { saw_done = true; return; }
                                mj::Value v;
                                try {
                                    v = mj::parse(payload);
                                } catch (...) {
+                                   return;
+                               }
+                               // T11: error object mid-stream -> fail the round
+                               if (const mj::Value* e = v.find("error")) {
+                                   if (e->is_object()) {
+                                       if (const mj::Value* m = e->find("message")) {
+                                           if (m->is_string()) stream_error = m->str;
+                                       }
+                                   } else if (e->is_string()) {
+                                       stream_error = e->str;
+                                   }
+                                   if (stream_error.empty()) stream_error = "server error in stream";
+                                   loop_break = true;
                                    return;
                                }
                                // timings may also arrive in separate final chunks
@@ -3412,12 +3429,24 @@ static void run_chat_turn() {
                                    }
                                }
                            },
-                           err, status);
+                           err, status, "POST", &saw_done);
+
+        // T11: a mid-stream error object fails the round with its message;
+        // a stream that ended without [DONE] is reported as truncated.
+        if (!stream_error.empty()) {
+            err = stream_error;
+            ok = false;
+        } else if (ok && !saw_done && !g_abort.load() && !loop_break) {
+            err = "Stream ended without [DONE] (truncated)";
+            ok = false;
+        }
 
         // Thinking loop detected: the stream was cut off on purpose. Keep the
         // (looped) reasoning in the history, then tell the model to stop
-        // thinking and work, and continue with a fresh round.
-        if (loop_break) {
+        // thinking and work, and continue with a fresh round. (A mid-stream
+        // error object also sets loop_break to cut the stream, but that is
+        // handled as a failed round below, not as a nudge.)
+        if (loop_break && stream_error.empty()) {
             loop_nudges++;
             push_event({"info", "Thinking loop detected (" +
                 std::to_string(loop_nudges) + "/3) - reasoning cut off, nudging the model."});
