@@ -668,10 +668,24 @@ struct SseStream {
     long status = 0;
 };
 
+// scheme://authority (up to the first path slash)
+static std::string url_origin(const std::string& u) {
+    size_t sep = u.find("://");
+    if (sep == std::string::npos) return "";
+    size_t p = u.find('/', sep + 3);
+    return u.substr(0, p == std::string::npos ? u.size() : p);
+}
+
 // Resolve the endpoint event's data (usually a path like
 // "/messages/?session_id=x") against the stream URL.
+// T16: an absolute URL is only accepted when it has the same origin as the
+// stream URL - the configured headers (Authorization!) must not travel to a
+// foreign host the endpoint event names. "" = refuse.
 std::string resolve_endpoint(const std::string& base, const std::string& data) {
     if (data.compare(0, 7, "http://") == 0 || data.compare(0, 8, "https://") == 0) {
+        std::string bo = url_origin(base);
+        std::string do_ = url_origin(data);
+        if (!bo.empty() && do_ != bo) return "";
         return data;
     }
     size_t scheme_end = base.find("://");
@@ -750,6 +764,10 @@ bool sse_session(const Server& s, long timeout_sec,
                          std::lock_guard<std::mutex> l(st->mtx);
                          if (st->endpoint.empty()) {
                              st->endpoint = resolve_endpoint(s.url, payload);
+                             if (st->endpoint.empty()) {
+                                 st->err = "endpoint event points to a "
+                                           "foreign origin";
+                             }
                          }
                          return;
                      }
@@ -771,7 +789,9 @@ bool sse_session(const Server& s, long timeout_sec,
         while (now_ms() < deadline && !got) {
             {
                 std::lock_guard<std::mutex> l(st->mtx);
-                if (!st->endpoint.empty() || st->thread_done) got = true;
+                // T16: a refused endpoint (foreign origin) ends the wait too
+                if (!st->endpoint.empty() || st->thread_done ||
+                    !st->err.empty()) got = true;
             }
             if (!got) std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
