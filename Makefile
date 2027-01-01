@@ -26,7 +26,7 @@ VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo unkn
 
 # Shared libraries (identical for both binaries - no code duplication).
 LIB_SRC := src/http.cpp
-LIB_HDR := src/http.hpp src/json.hpp
+LIB_HDR := src/http.hpp src/json.hpp src/log.hpp
 
 # Static libcurl (+ OpenSSL, zlib, zstd, c-ares, idn2, psl, nghttp2, brotli)
 # for the HTTP layer - http:// and https:// alike, no runtime dependency and

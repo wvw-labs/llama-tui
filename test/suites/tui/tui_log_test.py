@@ -35,6 +35,17 @@ def main() -> int:
             checks.expect_in("session uptime", "session end: uptime=", body)
             checks.check("no wire dump at INFO", "sse data:" not in body)
 
+            # ---- T13: -v (DEBUG) logs the http.cpp lines too. Before the
+            # ODR fix the header's anonymous namespace gave http.cpp its own
+            # State (level INFO, never inited) and its DEBUG lines vanished.
+            log_v = os.path.join(tmp, "llv.log")
+            envv = {"LLAMA_TUI_LOG": log_v, "LLAMA_TUI_URL": url}
+            with TuiApp("llama-tui-dynamic", args=["-p", "hi", "-v"], cols=100,
+                        rows=30, env=envv, cwd=tmp) as tui:
+                tui.pump(4.0)
+            bodyv = open(log_v).read() if os.path.exists(log_v) else ""
+            checks.expect_in("T13: http.cpp DEBUG line present", "http GET", bodyv)
+
             # ---- -vv adds the SSE wire dump
             log2 = os.path.join(tmp, "ll2.log")
             env2 = {"LLAMA_TUI_LOG": log2, "LLAMA_TUI_URL": url}

@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 #include <syslog.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -31,21 +32,25 @@ namespace log_ {
 
 enum Level { ERROR = 1, WARN = 2, INFO = 3, DEBUG = 4, TRACE = 5 };
 
-namespace {
-    struct State {
-        Level level = INFO;
-        FILE* file = nullptr;
-        bool stderr_mirror = false;
-        bool syslog = false;
-        bool wire = false; // -vvv: untruncated SSE payloads + HTTP bodies
-        std::string path;
-        std::mutex mtx;
-    };
-    inline State& state() {
-        static State s;
-        return s;
-    }
-} // namespace
+// T13: no anonymous namespace - it gave every translation unit its own
+// State while emit<> has external linkage (ODR violation: which State an
+// instantiation used was up to the linker, so e.g. the DEBUG lines from
+// http.cpp vanished). One function-local static in an inline function is
+// one object program-wide. level/wire are atomic: the UI, worker and aux
+// threads read them while /set and the -v flags write them.
+struct State {
+    std::atomic<Level> level{INFO};
+    FILE* file = nullptr;
+    bool stderr_mirror = false;
+    bool syslog = false;
+    std::atomic<bool> wire{false}; // -vvv: untruncated SSE payloads + HTTP bodies
+    std::string path;
+    std::mutex mtx;
+};
+inline State& state() {
+    static State s;
+    return s;
+}
 
 inline Level parse_level(const std::string& s) {
     if (s == "ERROR") return ERROR;
@@ -103,9 +108,9 @@ inline bool init(const std::string& dest, Level lvl) {
     return true;
 }
 
-inline void set_level(Level lvl) { state().level = lvl; }
-inline void set_wire(bool on) { state().wire = on; }
-inline bool wire() { return state().wire; }
+inline void set_level(Level lvl) { state().level.store(lvl); }
+inline void set_wire(bool on) { state().wire.store(on); }
+inline bool wire() { return state().wire.load(); }
 
 inline const char* level_name(Level l) {
     switch (l) {
@@ -122,7 +127,7 @@ inline const char* level_name(Level l) {
 template <typename... Args>
 inline void emit(Level lvl, const char* fmt, Args... args) {
     State& s = state();
-    if (lvl > s.level) return;
+    if (lvl > s.level.load()) return;
     char msg[8192];
     std::snprintf(msg, sizeof(msg), fmt, args...);
     auto now = std::chrono::system_clock::now();
