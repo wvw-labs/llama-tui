@@ -143,7 +143,9 @@ with `make screenshots-live` / `python3 test/tools/capture_screenshots.py
   (ImageMagick), capped at 16 MB each. `/img clear` drops the pending images.
   The client also injects a built-in `read_image` tool that is answered
   locally: the model can read an image from the working directory and gets it
-  back as a multimodal tool result (text + `image_url` part).
+  back as a multimodal tool result (text + `image_url` part). The path is
+  resolved against the CWD and must stay inside it (symlink escapes included)
+  – the tool runs on the host, so it cannot be pointed at arbitrary files.
 - **Activity indicator**: while the LLM is working, the bottom stats line
   shows an animated spinner ("⠋ working") next to the performance stats –
   also while waiting for the first token.
@@ -504,6 +506,12 @@ LLAMA_LIVE_URL=http://myhost:8080 make test
 | `suites/tui/tui_builtin_tools_test.py` | the client's own built-ins when the server offers none: `read_file`/`write_file`/`edit_file`/`exec_shell_command`/`file_glob_search`/`grep_search`/`get_info`, all executed via `docker exec` in the container |
 | `suites/tui/tui_skills_test.py` | client-side skills: `.claude/skills` merge into list result, read from disk first, server fallback |
 | `suites/tui/tui_skills_mcp_test.py` | SEP-2640 skills over MCP: skills/list merge, skills_read via resources/read (uri and name resolution), skill_exec runs the script in the container, capability-declaration errors |
+| `suites/tui/tui_skills_cache_test.py` | the skills-extension probe caches only unambiguous answers: a transient failure (server briefly down) is re-probed after recovery instead of being cached as "not declared" |
+| `suites/tui/tui_badrequest_history_test.py` | a permanent HTTP 400 does not destroy the chat history: heals on the working copy, commits only on a successful retry, `/save` still holds the loaded messages |
+| `suites/tui/tui_dotenv_settings_test.py` | `LLAMA_TUI_*` settings from the `.env` files apply at startup and are re-applied on `/clear` |
+| `suites/tui/tui_compact_restart_guard_test.py` | a failed COMPACT=2 restart (empty continuation prompt) resets the in-restart flag via RAII – compaction keeps working on later turns |
+| `suites/tui/tui_readimage_cwd_test.py` | `read_image` is confined to the working directory: absolute paths, `../` escapes and symlink escapes are refused, plain relative paths work |
+| `suites/tui/tui_tool_abort_test.py` | CTRL+C ends running tool calls: the container process is killed and the turn ends instead of running to the tool timeout |
 | `suites/tui/tui_img_test.py` | `/img`: selector, directory navigation, direct path, `/img clear`, `read_image` tool with multimodal result, webp/downscale transcoding - including the real photos `test/data/slash.jpeg` (JPEG as-is) and `test/data/linus.webp` (WebP → png 2000x1267); the `IMAGE_KB` cap (rejection names it), the 8-images-per-message limit and the >8 MB multimodal regression |
 | `suites/tui/tui_idle_silence_test.py` | idle rewrites no screen rows (selection-safe); busy streams do |
 | `suites/tui/tui_stream_timeout_test.py` | long silent prefill does not trip the SSE deadline (no idle kill while the server processes the prompt) |

@@ -17,8 +17,9 @@
 //   (usage + timings chunks, requested via stream_options include_usage)
 //   + /props. No /metrics dependency.
 //
-// No external dependencies: sockets, termios, ANSI escape codes. https://
-// URLs are served by a curl child process (the only runtime dependency).
+// No external dependencies at runtime: sockets, termios, ANSI escape codes.
+// https:// is served by statically linked libcurl (the build fetches pinned
+// artifacts via scripts/fetch-deps.sh + scripts/deps.lock).
 //
 // Threading model:
 //   UI thread    - owns all UI state (g_lines, g_input, ...), renders, reads keys.
