@@ -18,6 +18,7 @@ Usage:
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -121,33 +122,50 @@ def build() -> bool:
 
 
 def run_suite(rel: str, capture: bool = False):
-    """Run one suite; return (skipped, failed)."""
-    print(f"\n=== {rel} ===")
+    """Run one suite; return (skipped, failed, output)."""
     proc = subprocess.run([sys.executable, os.path.join(HERE, rel)], cwd=ROOT,
-                          capture_output=capture, text=True)
-    if capture:
-        print(proc.stdout, end="")
-        if proc.stderr:
-            print(proc.stderr, end="", file=sys.stderr)
-    skipped = capture and "SKIP" in proc.stdout
-    return skipped, proc.returncode != 0
+                          capture_output=True, text=True)
+    out = proc.stdout
+    skipped = capture and "SKIP" in out
+    return skipped, proc.returncode != 0, (out, proc.stderr)
 
 
 def main() -> int:
     if not build():
         return 1
 
+    # The suites are self-contained (each starts its mock servers on free
+    # ports), so they run in parallel; output is buffered per suite and
+    # printed in suite order once each finishes. Concurrency is capped:
+    # the timing-sensitive suites (idle silence, live rate) share the CPU.
+    workers = min(4, os.cpu_count() or 1)
+    print(f"running {len(UNIT_SUITES) + len(TUI_SUITES) + len(STATS_SUITES)} "
+          f"suites, {workers} at a time")
+    results = {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(run_suite, rel): rel
+                   for rel in UNIT_SUITES + TUI_SUITES + STATS_SUITES}
+        for fut, rel in futures.items():
+            results[rel] = fut.result()  # errors surface as bad, not raise
     failed = []
     skipped = []
     for rel in UNIT_SUITES + TUI_SUITES + STATS_SUITES:
-        skip, bad = run_suite(rel)
+        skip, bad, (out, err) = results[rel]
+        print(f"\n=== {rel} ===")
+        print(out, end="")
+        if err:
+            print(err, end="", file=sys.stderr)
         if skip:
             skipped.append(rel)
         elif bad:
             failed.append(rel)
 
     # Live-server suite: runs against a real llama-server when reachable.
-    skip, bad = run_suite(LIVE_SUITE, capture=True)
+    skip, bad, (out, err) = run_suite(LIVE_SUITE, capture=True)
+    print(f"\n=== {LIVE_SUITE} ===")
+    print(out, end="")
+    if err:
+        print(err, end="", file=sys.stderr)
     if skip:
         skipped.append(LIVE_SUITE)
     elif bad:
