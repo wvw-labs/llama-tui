@@ -86,6 +86,9 @@ static std::mutex g_state_mtx;
 static std::string g_model;                // full model ID for API requests
 static std::string g_model_short;          // short name for display
 static std::vector<mj::Value> g_tools;     // OpenAI tool definitions
+// T14: the server + client built-in tools WITHOUT the MCP part, snapshotted
+// at connect time; /mcp reload rebuilds g_tools from it.
+static std::vector<mj::Value> g_base_tools;
 
 // MCP servers from mcp.json (path via LLAMA_TUI_MCP_CONFIG). Loaded at
 // startup and on /mcp reload; read by the chat worker, aux jobs and the UI,
@@ -1338,6 +1341,8 @@ static bool tools_have_name(const std::vector<mj::Value>& tools, const std::stri
 // LLAMA_TUI_MCP_CONFIG - later ones complement/override, see mcp.hpp) and
 // announce it. Runs on the main thread before the first connect, and on the
 // aux thread for /mcp reload (and /clear).
+static void append_mcp_tools(std::vector<mj::Value>& defs); // defined below
+
 static void load_mcp_config(bool announce) {
     const char* env = std::getenv("LLAMA_TUI_MCP_CONFIG");
     mcp::Config cfg = mcp::load_config(env ? env : "");
@@ -1347,6 +1352,19 @@ static void load_mcp_config(bool announce) {
     {
         std::lock_guard<std::mutex> l(g_mcp_mtx);
         g_mcp = cfg;
+    }
+    // T14: rebuild the tool list the model sees. Before, g_tools kept the
+    // MCP tools of the old config until /connect: removed servers stayed
+    // visible to the model, new ones invisible.
+    if (g_connected.load()) {
+        std::vector<mj::Value> tools;
+        {
+            std::lock_guard<std::mutex> l(g_state_mtx);
+            tools = g_base_tools;
+        }
+        append_mcp_tools(tools);
+        std::lock_guard<std::mutex> l(g_state_mtx);
+        g_tools = tools;
     }
     if (!announce) return;
     if (!cfg.error.empty()) {
@@ -1801,6 +1819,10 @@ static bool fetch_server_info(ServerInfo& si, std::string& err) {
         !tools_have_name(si.tools, "read")) si.tools.push_back(make_skills_read_tool());
     if (!tools_have_name(si.tools, "skill_exec")) si.tools.push_back(make_skill_exec_tool());
     // Plus the tools of the MCP servers from mcp.json (client-side MCP).
+    {
+        std::lock_guard<std::mutex> l(g_state_mtx);
+        g_base_tools = si.tools; // T14: snapshot for /mcp reload
+    }
     append_mcp_tools(si.tools);
     return true;
 }
