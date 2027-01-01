@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <poll.h>
+#include <signal.h>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -111,6 +112,7 @@ inline CapResult run_in_container(const std::vector<std::string>& argv,
         ::dup2(out_pipe[1], STDERR_FILENO); // merge stderr into the capture
         ::close(in_pipe[0]);
         ::close(out_pipe[1]);
+        signal(SIGPIPE, SIG_DFL); // the child gets the default action back
         std::vector<char*> cargv;
         for (auto& a : full) cargv.push_back(const_cast<char*>(a.c_str()));
         cargv.push_back(nullptr);
@@ -125,7 +127,11 @@ inline CapResult run_in_container(const std::vector<std::string>& argv,
     size_t off = 0;
     while (off < in.size()) {
         ssize_t n = ::write(in_pipe[1], in.data() + off, in.size() - off);
-        if (n <= 0) break; // server closed stdin early: fine
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break; // EPIPE & co: the child is gone, its exit status tells all
+        }
+        if (n == 0) break;
         off += (size_t)n;
     }
     ::close(in_pipe[1]);

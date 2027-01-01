@@ -5379,6 +5379,12 @@ int main(int argc, char** argv) {
     // UTF-8 aware wcwidth() on glibc; musl does not need it but it is harmless
     std::setlocale(LC_CTYPE, "");
 
+    // SIGPIPE must not kill the app: child processes (docker exec, MCP stdio
+    // servers) may exit before their stdin was fully read; the write loops
+    // then report EPIPE and handle it. Children reset it to SIG_DFL before
+    // execvp (they should die on it like any normal command).
+    signal(SIGPIPE, SIG_IGN);
+
     // Configurable limits/timeouts (defaults in parentheses):
     //   LLAMA_TUI_HTTP_TIMEOUT=      info fetch timeout (10 s)
     //   LLAMA_TUI_TOOL_TIMEOUT=      tool execution timeout (120 s)

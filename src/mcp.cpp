@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <poll.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
@@ -429,6 +430,7 @@ bool spawn_stdio(const Server& s, StdioProc& p, std::string& err) {
         ::dup2(out_pipe[1], STDOUT_FILENO);
         ::close(in_pipe[0]);
         ::close(out_pipe[1]);
+        signal(SIGPIPE, SIG_DFL); // the child gets the default action back
         std::vector<char*> cargv;
         cargv.reserve(argv.size() + 1);
         for (auto& a : argv) cargv.push_back(const_cast<char*>(a.c_str()));

@@ -39,6 +39,8 @@ TUI_SUITES = [
     "suites/tui/tui_log_test.py",
     "suites/tui/tui_mcp_test.py",
     "suites/tui/tui_dotenv_test.py",
+    "suites/tui/tui_sigpipe_test.py",
+    "suites/tui/tui_filemode_test.py",
     "suites/tui/tui_builtin_tools_test.py",
     "suites/tui/tui_skills_test.py",
     "suites/tui/tui_skills_mcp_test.py",
@@ -68,6 +70,7 @@ STATS_SUITES = [
 # Unit tests (compile small C++ harnesses against src/, no pty needed).
 UNIT_SUITES = [
     "suites/unit/json_test.py",
+    "suites/unit/sigpipe_test.py",
 ]
 LIVE_SUITE = "suites/tui/live_server_test.py"
 STRESS = "suites/tui/stress_pty_test.py"  # informational measurement, not pass/fail
