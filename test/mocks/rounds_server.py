@@ -23,6 +23,10 @@ RESUME_TEXT = "CWD=/work - see TODO.md - open: finish the parser - next: write t
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # server-side step counter: the client trims old tool results out of the
+    # request (mid-turn compaction), so counting them there would never reach
+    # ROUNDS
+    steps = 0
 
     def log_message(self, fmt, *args):
         pass
@@ -62,7 +66,11 @@ class Handler(BaseHTTPRequestHandler):
                 last = c if isinstance(c, str) else ""
                 break
         last_role = msgs[-1].get("role") if msgs else ""
-        n_tool = sum(1 for m in msgs if m.get("role") == "tool")
+        if last_role == "tool":
+            Handler.steps += 1
+        else:
+            Handler.steps = 0
+        n_tool = Handler.steps
         stream = body.get("stream", True)
         if not stream:
             # non-streaming request (the continuation-prompt round)

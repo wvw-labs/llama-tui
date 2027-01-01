@@ -2841,7 +2841,8 @@ static int effective_n_ctx() {
     return n > 0 ? n : (int)g_context_size.load();
 }
 
-static size_t trim_messages(std::vector<mj::Value>& msgs, int prompt_n, bool force) {
+static size_t trim_messages(std::vector<mj::Value>& msgs, int prompt_n, bool force,
+                            size_t* kept_from = nullptr) {
     const int n_ctx = effective_n_ctx();
     const int thr = g_compact_threshold.load();
     // 64-bit: prompt_n * 100 overflows int for huge prompt counts.
@@ -2883,16 +2884,31 @@ static size_t trim_messages(std::vector<mj::Value>& msgs, int prompt_n, bool for
         chars += len;
         keep_from = i;
     }
-    // never start the kept history with a tool result or with an assistant
-    // message that has tool_calls (their results would be missing)
-    while (keep_from < msgs.size()) {
+    // T08: align the cut to a tool-call group. The old forward scan looked
+    // for a user or plain assistant message - inside a long tool turn (the
+    // tail is one chain of assistant(tool_calls)/tool messages, the turn has
+    // not produced a plain answer yet) it ran to the end and the trim did
+    // nothing. Now: a cut that lands on a tool result walks back to the
+    // assistant(tool_calls) that starts its group (pair stays intact); a cut
+    // on a user or assistant message is already a group/turn boundary.
+    if (keep_from > start && keep_from < msgs.size()) {
         const mj::Value& m = msgs[keep_from];
         const mj::Value* r = m.find("role");
         std::string role = (r && r->is_string()) ? r->str : std::string();
-        if (role == "user" || (role == "assistant" && !m.find("tool_calls"))) break;
-        keep_from++;
+        if (role == "tool") {
+            for (size_t g = keep_from; g-- > start;) {
+                const mj::Value& gm = msgs[g];
+                const mj::Value* gr = gm.find("role");
+                if (gr && gr->is_string() && gr->str == "assistant" &&
+                    gm.find("tool_calls")) {
+                    keep_from = g;
+                    break;
+                }
+            }
+        }
     }
     if (keep_from <= start || keep_from >= msgs.size()) return 0;
+    if (kept_from) *kept_from = keep_from;
     std::vector<mj::Value> kept;
     if (start == 1) kept.push_back(msgs[0]); // keep the system prompt
     kept.insert(kept.end(), msgs.begin() + (long)keep_from, msgs.end());
@@ -3217,16 +3233,18 @@ static void run_chat_turn() {
         // working set and the committed history together, so the next request
         // - and later turns - actually see the smaller history.
         if (round > 1 && last_prompt_n > 0) {
-            size_t new_count = msgs.size() - base;
             size_t removed = 0;
+            size_t kept_from = base;
             {
                 std::lock_guard<std::mutex> l(g_msg_mtx);
-                removed = trim_messages(msgs, last_prompt_n, false);
+                removed = trim_messages(msgs, last_prompt_n, false, &kept_from);
                 if (removed > 0) trim_messages(g_messages, last_prompt_n, false);
             }
             if (removed > 0) {
-                if (new_count > msgs.size()) new_count = msgs.size();
-                base = msgs.size() - new_count;
+                // T08: the cut is explicit now, not derived from sizes - the
+                // old base = msgs.size() - new_count was wrong whenever the
+                // trim cut into the current turn (lost or duplicated at commit).
+                base = kept_from;
             push_event({"info", "Context pressure - dropped " + std::to_string(removed) +
                     " older messages mid-turn."});
             }
@@ -3434,16 +3452,15 @@ static void run_chat_turn() {
             // the working set and retry the round instead of giving up.
             if (err_is_context(err) && ctx_retries < 3 && msgs.size() > 2) {
                 ctx_retries++;
-                size_t new_count = msgs.size() - base;
                 size_t removed = 0;
+                size_t kept_from = base;
                 {
                     std::lock_guard<std::mutex> l(g_msg_mtx);
-                    removed = trim_messages(msgs, last_prompt_n, true);
+                    removed = trim_messages(msgs, last_prompt_n, true, &kept_from);
                     if (removed > 0) trim_messages(g_messages, last_prompt_n, true);
                 }
                 if (removed > 0) {
-                    if (new_count > msgs.size()) new_count = msgs.size();
-                    base = msgs.size() - new_count;
+                    base = kept_from; // T08: explicit cut, see above
                     push_event({"info", "Context exhausted - dropped " +
                         std::to_string(removed) + " older messages, retrying."});
                     continue;
