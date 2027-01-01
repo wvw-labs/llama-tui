@@ -41,6 +41,7 @@ TUI_SUITES = [
     "suites/tui/tui_dotenv_test.py",
     "suites/tui/tui_sigpipe_test.py",
     "suites/tui/tui_filemode_test.py",
+    "suites/tui/tui_badrequest_history_test.py",
     "suites/tui/tui_builtin_tools_test.py",
     "suites/tui/tui_skills_test.py",
     "suites/tui/tui_skills_mcp_test.py",

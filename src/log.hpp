@@ -131,7 +131,9 @@ inline void emit(Level lvl, const char* fmt, Args... args) {
     std::time_t t = std::chrono::system_clock::to_time_t(now);
     std::tm tm;
     localtime_r(&t, &tm);
-    char stamp[40];
+    // 96, not 40: gcc's -Wformat-truncation sizes %04d by the int range
+    // (tm_year+1900 as an unbounded int -> up to 78 bytes total).
+    char stamp[96];
     std::snprintf(stamp, sizeof(stamp), "%04d-%02d-%02dT%02d:%02d:%02d.%03d ",
                   tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour,
                   tm.tm_min, tm.tm_sec, (int)ms);

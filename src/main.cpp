@@ -3111,6 +3111,12 @@ static void run_chat_turn() {
     long long t_turn_start = now_ms();
     L_INFO("turn start: messages=%zu", msgs.size());
     size_t base = msgs.size();      // index of this turn's first message (moves when trimmed)
+    const size_t base0 = base;      // untouched original: the commit path needs it
+    // T05: self-healing drops work on this COPY (msgs) only. The committed
+    // history (g_messages) is replaced with the healed copy only when a
+    // retry actually succeeds - a permanent 400 then leaves the history
+    // byte-identical instead of eating it message by message.
+    bool healed = false;
     bool completed = false;
     std::string fail_reason;
     int last_prompt_n = 0;
@@ -3187,9 +3193,9 @@ static void run_chat_turn() {
             while (msgs.size() > 1 && msg_has_tool_calls(msgs.back())) msgs.pop_back();
             dropped_dangling = msgs.size() < before;
             base = std::min(base, msgs.size());
-            if (g_messages.size() > msgs.size()) g_messages.resize(msgs.size());
         }
         if (dropped_dangling) {
+            healed = true;
             push_event({"info", "Dropped dangling assistant message "
                 "(tool_calls without tool results) before sending."});
         }
@@ -3401,15 +3407,20 @@ static void run_chat_turn() {
             // the session broken until /clear. Heal instead: drop the newest
             // message (the poison is usually the most recent one) and retry
             // the round.
-            bool bad_request = status == 400 || err_is_malformed_request(err);
             // llama-server's specific complaint about a dangling
             // assistant(tool_calls) as the last message: drop that message
             // directly instead of wasting a retry on it.
             bool dangling_tc =
                 err.find("Cannot continue an assistant message") != std::string::npos ||
                 err.find("cannot continue an assistant message") != std::string::npos;
+            // T05: heal ONLY parse/tokenize-shaped errors. A plain 400 that
+            // is not a parse error (unknown model, unsupported parameter,
+            // rate limit, ...) is a request problem, not history poison -
+            // dropping messages for it just eats the history.
+            bool bad_request = dangling_tc || err_is_malformed_request(err);
             if (bad_request && req_drops < 8 && msgs.size() > 1) {
                 req_drops++;
+                healed = true;
                 {
                     std::lock_guard<std::mutex> l(g_msg_mtx);
                     if (dangling_tc) {
@@ -3420,12 +3431,6 @@ static void run_chat_turn() {
                         msgs.pop_back();
                     }
                     base = std::min(base, msgs.size());
-                    // Mirror the drop into the committed history when the
-                    // working set shrank below it (the poison may be an old
-                    // message, not just this turn's).
-                    if (g_messages.size() > msgs.size()) {
-                        g_messages.resize(msgs.size());
-                    }
                 }
                 std::string why = err.empty() ? ("HTTP " + std::to_string(status))
                                               : utf8_truncate(err, 160);
@@ -3557,7 +3562,14 @@ static void run_chat_turn() {
     // in the queue loop stops the batch and the turn is simply dropped).
     {
         std::lock_guard<std::mutex> l(g_msg_mtx);
-        if ((completed || msgs.size() > base) && g_messages.size() >= base) {
+        bool produced = completed || msgs.size() > base;
+        if (healed && produced && !g_messages.empty()) {
+            // A drop was followed by a successful round: commit the healed
+            // working set wholesale - it is the full history (minus the
+            // dropped poison) plus this turn's messages. The empty check
+            // guards against /clear having emptied the history mid-turn.
+            g_messages = msgs;
+        } else if (produced && g_messages.size() >= base) {
             if (!completed) {
                 // some rounds (with tool results) happened before the failure: keep them
                 // and close the turn so the history stays well-formed. Keep the
@@ -3568,8 +3580,12 @@ static void run_chat_turn() {
                 msgs.push_back(make_assistant("[Generation interrupted: " + reason + "]"));
             }
             g_messages.insert(g_messages.end(), msgs.begin() + (long)base, msgs.end());
-        } else if (g_messages.size() == base && base > 0) {
-            g_messages.pop_back(); // nothing was produced: drop the dangling user message
+        } else if (g_messages.size() == (healed ? base0 : base) &&
+                   (healed ? base0 : base) > 0) {
+            // nothing was produced: drop the dangling user message. With a
+            // failed heal the committed history was never touched, so the
+            // comparison uses the ORIGINAL turn base.
+            g_messages.pop_back();
             if (!g_abort.load()) {
                 push_event({"info", "Message not kept in history (press ↑ to edit and resend)."});
             }

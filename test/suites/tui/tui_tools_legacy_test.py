@@ -23,8 +23,13 @@ COLS, ROWS = 100, 40
 
 def main() -> int:
     checks = Checks()
+    # Isolated cwd: a project mcp.json in the checkout (user config, not in
+    # git) must not add servers to the /tools listing the test counts.
+    import tempfile
     with Server("legacy_tools_server.py") as url:
-        with TuiApp("llama-tui-dynamic", url=url, cols=COLS, rows=ROWS) as tui:
+        with tempfile.TemporaryDirectory() as tmp, \
+             TuiApp("llama-tui-dynamic", url=url, cols=COLS, rows=ROWS,
+                    cwd=tmp) as tui:
             tui.pump(1.0)
             tui.send_line("/tools")            # -> built-in + MCP servers derived from names
             tui.pump(1.2)
