@@ -363,7 +363,10 @@ HttpResult http_request(const std::string& url, const std::string& method,
     curl_easy_setopt(raw, CURLOPT_URL, url.c_str());
     curl_easy_setopt(raw, CURLOPT_HTTPHEADER, sg.l);
     curl_easy_setopt(raw, CURLOPT_CUSTOMREQUEST, method.c_str());
-    curl_easy_setopt(raw, CURLOPT_CONNECTTIMEOUT, timeout_sec);
+    // T19: the connect timeout is its own setting (CONNECT_TIMEOUT, default
+    // 30 s) - it used to be the request timeout, and CONNECT_TIMEOUT was
+    // ignored entirely. LOW_SPEED_TIME stays the idle deadline of the call.
+    curl_easy_setopt(raw, CURLOPT_CONNECTTIMEOUT, http_connect_timeout());
     // idle approximation: fail when the transfer stays below 1 byte/s
     curl_easy_setopt(raw, CURLOPT_LOW_SPEED_LIMIT, 1L);
     curl_easy_setopt(raw, CURLOPT_LOW_SPEED_TIME, timeout_sec);
