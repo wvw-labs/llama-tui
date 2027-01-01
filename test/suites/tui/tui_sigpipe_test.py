@@ -42,7 +42,10 @@ def main() -> int:
                    "LLAMA_TUI_MCP_DOCKER": "sandbox"}
             with TuiApp("llama-tui-dynamic", url=url, cols=COLS,
                         rows=ROWS, env=env, cwd=tmp) as tui:
-                tui.pump(2.5)
+                # Wait for the connection instead of a fixed pump: under
+                # parallel suite load 2.5 s can expire before the app is up,
+                # and commands sent while connecting are dropped.
+                tui.wait_for("Connected", timeout=20)
                 # 100 KB to a directory that does not exist: the child exits
                 # before reading stdin -> EPIPE on the pipe write
                 tui.send_line("/tools built-in write_file")
@@ -54,16 +57,21 @@ def main() -> int:
                 tui.send("\n")
                 # Wait for the tool result instead of a fixed pump: under
                 # parallel suite load the fixed schedule missed the window.
-                tui.wait_for("write failed (exit 1)", timeout=15)
+                tui.wait_for("write failed (exit 1)", timeout=30)
                 # the app must still be alive and usable
                 tui.send_line("/props")
-                tui.wait_for("mock-model", timeout=10)
+                tui.wait_for("mock-model", timeout=15)
 
             text = tui.text
             checks.expect_in("tool error shown", "write failed (exit 1)", text)
             checks.expect_in("tool error names the missing directory",
                              "directory /nonexistent does not exist", text)
             checks.expect_in("app survived (props answered)", "mock-model", text)
+            if checks.failed:
+                # Diagnose-Hilfe: ohne dies sieht man im CI-Log nur den
+                # Check-Namen, nicht was der App-Stream tatsächlich enthielt.
+                print("--- tui.text tail on failure ---")
+                print(text[-3000:])
     return checks.summary()
 
 
