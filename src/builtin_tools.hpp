@@ -66,17 +66,35 @@ inline std::string dir_guard(const std::string& path) {
 // single rename - `cat > target` would truncate the target first and leave
 // it empty if the write dies halfway. On any failure the temp file is
 // removed and the target is untouched.
+//
+// The target's identity is preserved (busybox-compatible):
+//   - a symlink is resolved first, so the link itself survives the rename
+//     and the write lands in its target;
+//   - an existing target's mode (and, where permitted, owner) is copied to
+//     the temp file - mktemp's 0600 must not turn a 755 script into a
+//     non-executable one;
+//   - a new file gets the umask default (0666 & ~umask) instead of 0600.
 inline std::string atomic_write_cmd(const std::string& path) {
+    std::string q = sq(path);
     return dir_guard(path) +
-           "tmp=\"$(mktemp " + sq(path + ".llama-tui.XXXXXX") + ")\" && "
-           "cat > \"$tmp\" && mv -f \"$tmp\" " + sq(path) +
-           " || { rm -f \"$tmp\"; exit 1; }";
+           "if [ -L " + q + " ]; then t=\"$(readlink -f -- " + q + ")\"; "
+           "else t=" + q + "; fi; "
+           "tmp=\"$(mktemp \"$(dirname -- \"$t\")/.llama-tui.XXXXXX\")\" && "
+           "cat > \"$tmp\" && "
+           "if [ -e \"$t\" ]; then "
+           "  chmod \"$(stat -c %a \"$t\")\" \"$tmp\" 2>/dev/null; "
+           "  chown \"$(stat -c %u:%g \"$t\")\" \"$tmp\" 2>/dev/null || true; "
+           "else "
+           "  um=$(umask); chmod \"$(printf '%o' $((0666 & ~um)))\" \"$tmp\" 2>/dev/null || true; "
+           "fi; "
+           "mv -f \"$tmp\" \"$t\" || { rm -f \"$tmp\"; exit 1; }";
 }
 
 struct CapResult {
     std::string out;
     int status = -1;     // exit status (-1 = signal/kill)
     std::string err;     // transport error ("" = ok)
+    bool truncated = false; // output hit kOutputCap: out is incomplete
 };
 
 // Run argv (a full command line, e.g. {"sh","-c",cmd}) inside the docker
@@ -122,7 +140,9 @@ inline CapResult run_in_container(const std::vector<std::string>& argv,
     ::close(in_pipe[0]);
     ::close(out_pipe[1]);
 
-    // Feed stdin (write_file/edit_file content), then close it.
+    // Feed stdin (write_file/edit_file content), then close it. The child
+    // may die before reading (dir guard, bad path): with SIGPIPE ignored in
+    // the parent (main()) the write reports EPIPE - just stop feeding.
     std::string in = stdin_data;
     size_t off = 0;
     while (off < in.size()) {
@@ -168,6 +188,7 @@ inline CapResult run_in_container(const std::vector<std::string>& argv,
                     r.out.append(buf, (size_t)n);
                     r.out.resize(kOutputCap);
                     r.out += "\n... (truncated)";
+                    r.truncated = true;
                     continue;
                 }
                 r.out.append(buf, (size_t)n);
@@ -390,6 +411,13 @@ inline std::string exec(const std::string& name, const mj::Value& params,
         CapResult rd = shd("cat -- " + sq(path));
         if (!rd.err.empty()) { err = rd.err; return {}; }
         if (rd.status != 0) { err = "read failed (exit " + std::to_string(rd.status) + ")"; return {}; }
+        if (rd.truncated) {
+            // Writing the truncated content back would destroy the file.
+            err = "file too large: " + path + " exceeds the " +
+                  std::to_string(kOutputCap / (1024 * 1024)) +
+                  " MB read cap - refusing to edit truncated content";
+            return {};
+        }
         std::string content = rd.out;
         size_t count = 0;
         std::string out;
