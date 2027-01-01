@@ -110,11 +110,15 @@ namespace {
     // so the binary verifies against the system store on any distro.
     // Env overrides (in this order): SSL_CERT_FILE, CURL_CA_BUNDLE.
     const char* find_ca_bundle() {
+        // T20: the /set CA_BUNDLE override is read on EVERY request - it used
+        // to be folded into the one-time static initializer, so a bundle set
+        // after the first request never applied. Only the automatic probe is
+        // cached.
+        {
+            std::lock_guard<std::mutex> l(g_ca_mtx);
+            if (!g_ca_bundle.empty()) return g_ca_bundle.c_str();
+        }
         static std::string bundle = [] {
-            {
-                std::lock_guard<std::mutex> l(g_ca_mtx);
-                if (!g_ca_bundle.empty()) return g_ca_bundle; // /set CA_BUNDLE wins
-            }
             for (const char* e : {"SSL_CERT_FILE", "CURL_CA_BUNDLE"}) {
                 const char* v = std::getenv(e);
                 if (v && *v) return std::string(v);
