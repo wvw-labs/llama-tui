@@ -3103,7 +3103,6 @@ static std::vector<mj::Value> compact_plan(const std::vector<mj::Value>& msgs,
         summary = llm_summarize(dropped, focus);
         summarized = !summary.empty();
     }
-    std::vector<mj::Value> out;
     if (!msgs.empty()) {
         const mj::Value* r = msgs[0].find("role");
         if (r && r->is_string() && r->str == "system") out.push_back(msgs[0]);
@@ -3115,8 +3114,7 @@ static std::vector<mj::Value> compact_plan(const std::vector<mj::Value>& msgs,
         out.push_back(sm);
     }
     out.insert(out.end(), probe.begin(), probe.end());
-    msgs = std::move(out);
-    return removed;
+    return out;
 }
 
 static void run_chat_turn();
@@ -4676,12 +4674,38 @@ static void run_command(const std::string& cmd) {
             return;
         }
         run_aux_command([focus] {
+            // T18: snapshot, plan (the COMPACT=3 summary runs without the
+            // lock - the UI stays responsive), apply only if the history did
+            // not change. g_busy keeps new turns out while this runs.
+            g_busy = true;
             bool summarized = false;
-            size_t removed;
+            size_t removed = 0;
+            std::vector<mj::Value> snap;
             {
                 std::lock_guard<std::mutex> l(g_msg_mtx);
-                removed = compact_messages(g_messages, 0, focus, true, summarized);
+                snap = g_messages;
             }
+            std::vector<mj::Value> planned =
+                compact_plan(snap, 0, focus, true, summarized, removed);
+            size_t kept = 0;
+            if (removed > 0) {
+                std::lock_guard<std::mutex> l(g_msg_mtx);
+                // T18: adopt only if unchanged (see trim_history_if_needed)
+                bool unchanged = g_messages.size() == snap.size();
+                if (unchanged && !snap.empty()) {
+                    const mj::Value* a = g_messages.back().find("content");
+                    const mj::Value* b = snap.back().find("content");
+                    unchanged = (a ? a->as_string() : std::string()) ==
+                                (b ? b->as_string() : std::string());
+                }
+                if (unchanged) {
+                    g_messages = std::move(planned);
+                    kept = g_messages.size();
+                } else {
+                    removed = 0; // history changed during the summary
+                }
+            }
+            g_busy = false;
             if (removed == 0) {
                 push_event({"info", "Nothing to compact - the history is too short."});
                 return;
@@ -4690,7 +4714,7 @@ static void run_command(const std::string& cmd) {
                 ? "Compacted: summarized and dropped "
                 : "Compacted: dropped ") +
                 std::to_string(removed) + " older messages (" +
-                std::to_string(g_messages.size()) + " kept)."});
+                std::to_string(kept) + " kept)."});
         });
         return;
     }
