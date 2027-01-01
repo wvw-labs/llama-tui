@@ -40,7 +40,9 @@ RUN make deps && make -j"$(nproc)" release
 # present. Alpine ships the WebP coder as a separate subpackage (the base
 # imagemagick package has no libwebp), so it must be listed explicitly.
 FROM build AS test
-RUN apk add --no-cache python3 imagemagick imagemagick-webp
+# py3-cryptography: the TLS suites (tui_tls_test, tui_cabundle_runtime_test)
+# generate certs at runtime and SKIP without it.
+RUN apk add --no-cache python3 py3-cryptography imagemagick imagemagick-webp
 RUN make test
 
 # Runtime image: the binaries are static (no runtime libs needed); only the

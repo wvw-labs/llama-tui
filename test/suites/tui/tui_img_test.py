@@ -170,7 +170,9 @@ def main() -> int:
             # converts to png (ImageMagick/dwebp/ffmpeg) before sending.
             # The real linus.webp (2240x1419) is resized by the converter's
             # '2000x2000>' rule to 2000x1267 on the way.
-            conv = shutil.which("convert") or shutil.which("magick")
+            # magick first: on IMv7 distros (Alpine) 'convert' is a shim that prints a
+            # deprecation warning on every call.
+            conv = shutil.which("magick") or shutil.which("convert")
             if conv:
                 tui.send_line("/img clear")
                 tui.send_line("/img linus.webp")
