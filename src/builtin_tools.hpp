@@ -506,9 +506,12 @@ inline std::string exec(const std::string& name, const mj::Value& params,
         std::string inc = pstr(params, "include");
         std::string cmd;
         if (!inc.empty()) {
-            // busybox grep has no --include: filter the files with find
-            cmd = "cd -- " + sq(path) + " && find . -name " + sq(inc) +
-                  " -type f -exec grep -Hn";
+            // busybox grep has no --include: filter the files with find.
+            // T22: -E in both branches (the include branch used basic regex:
+            // "foo|bar" matched without include and nothing with it), and
+            // find takes the path directly - "cd" failed when path was a file.
+            cmd = "find -- " + sq(path) + " -name " + sq(inc) +
+                  " -type f -exec grep -HEn";
         } else {
             cmd = "grep -rEn";
         }
