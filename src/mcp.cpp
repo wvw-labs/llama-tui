@@ -1022,18 +1022,35 @@ bool skills_extension(const Server& s, long timeout_sec, bool& dir_read,
     }
     SkillsCap cap;
     std::string e;
+    // T26: only cache unambiguous answers. A transport failure/timeout on
+    // all three probes used to be cached as "not declared" for the rest of
+    // the session - a server that was briefly down never recovered.
+    bool definitive = false;
     Value r = rpc_method(s, "server/discover", Value::mkObj(), timeout_sec, e);
-    if (e.empty() && caps_declare_skills(r, cap.dir_read)) cap.declared = true;
+    if (e.empty()) {
+        definitive = true; // the server answered: its capabilities are final
+        if (caps_declare_skills(r, cap.dir_read)) cap.declared = true;
+    }
     if (!cap.declared) {
         r = rpc_method(s, "initialize", Value::mkObj(), timeout_sec, e);
-        if (e.empty() && caps_declare_skills(r, cap.dir_read)) cap.declared = true;
+        if (e.empty()) {
+            definitive = true;
+            if (caps_declare_skills(r, cap.dir_read)) cap.declared = true;
+        }
     }
     if (!cap.declared) {
         // No discover/initialize surface: probe skills/list directly.
         Value arr = list_skills(s, timeout_sec, e);
-        if (e.empty()) cap.declared = true;
+        if (e.empty()) {
+            cap.declared = true;
+            definitive = true;
+        } else if (e.rfind("MCP error -32601", 0) == 0) {
+            definitive = true; // method not found: definitively not declared
+        } else {
+            err = e; // transient failure: report it, do not cache
+        }
     }
-    {
+    if (definitive) {
         std::lock_guard<std::mutex> l(g_skills_mtx);
         g_skills_cache[skills_cache_key(s)] = cap;
     }
