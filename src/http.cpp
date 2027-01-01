@@ -494,15 +494,11 @@ bool http_sse(const std::string& url, const std::string& body,
         err = "SSE line too large";
         return false;
     }
-    if (st < 200 || st >= 300) {
-        // error response: report status plus a snippet of the body
-        const std::string& b = ctx.err_body;
-        err = "HTTP " + std::to_string(st) + (b.empty() ? "" : ": " + b.substr(0, 2000));
-        return false;
-    }
 
-    // Transfer errors take precedence over received data: an abort after
-    // some chunks is still an abort, not a successful stream.
+    // T10: transfer errors FIRST. The old order checked the HTTP status
+    // before the curl result: with no response at all (server holds the
+    // connection, connect refused) st == 0 and the user got a bare
+    // "HTTP 0" - the timeout/abort/connect messages were unreachable.
     if (rc != CURLE_OK) {
         if (rc == CURLE_OPERATION_TIMEDOUT) {
             L_WARN("sse timeout: %s after %lds (status %ld)", url.c_str(),
@@ -515,6 +511,12 @@ bool http_sse(const std::string& url, const std::string& body,
         }
         else if (rc == CURLE_WRITE_ERROR || rc == CURLE_ABORTED_BY_CALLBACK) err = "aborted";
         else err = errbuf[0] ? errbuf : curl_easy_strerror(rc);
+        return false;
+    }
+    if (st < 200 || st >= 300) {
+        // error response: report status plus a snippet of the body
+        const std::string& b = ctx.err_body;
+        err = "HTTP " + std::to_string(st) + (b.empty() ? "" : ": " + b.substr(0, 2000));
         return false;
     }
 
